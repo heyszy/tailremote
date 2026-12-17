@@ -13,4 +13,4 @@ TimeoutStopSec=5
 NoNewPrivileges=yes
 
 [Install]
-WantedBy=hyprland-session.target
+WantedBy=graphical-session.target
