@@ -74,13 +74,14 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
 
         s->enc = tr_encoder_create(&ecfg, on_encoded_packet, s);
         if (!s->enc) {
-            snprintf(s->last_error, sizeof(s->last_error), "Hardware encoder initialization failed");
+            snprintf(s->last_error, sizeof(s->last_error), "Video encoder initialization failed");
             pthread_mutex_unlock(&s->media_mu);
             return;
         }
         s->frame_width = enc_w;
         s->frame_height = enc_h;
         s->enc_fps = cur_fps;
+        tr_encoder_output_size(s->enc, &s->encoded_width, &s->encoded_height);
         const char *bname = tr_encoder_backend_name(s->enc);
         snprintf(s->backend, sizeof(s->backend), "%s", bname ? bname : "hw");
         atomic_store(&s->force_idr, true);
@@ -298,6 +299,13 @@ static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size
     }
 }
 
+void tr_host_set_session_fps(tr_session_t *s, int fps) {
+    if (s->software_encoder && fps > TR_SOFTWARE_ENCODER_MAX_FPS) {
+        fps = TR_SOFTWARE_ENCODER_MAX_FPS;
+    }
+    s->fps = fps;
+}
+
 tailrtc_t *tr_host_create_rtc(tr_session_t *s) {
     tailrtc_config_t rcfg;
     memset(&rcfg, 0, sizeof(rcfg));
@@ -318,7 +326,10 @@ tailrtc_t *tr_host_create_rtc(tr_session_t *s) {
 
 tr_capture_t *tr_host_create_capture(tr_session_t *s) {
     tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, s);
-    if (new_cap) tr_capture_set_show_cursor(new_cap, s->show_cursor);
+    if (new_cap) {
+        tr_capture_set_show_cursor(new_cap, s->show_cursor);
+        if (s->software_encoder) tr_capture_disable_dmabuf(new_cap);
+    }
     return new_cap;
 }
 

@@ -189,7 +189,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             cmake ninja pkgconf wayland wayland-protocols libpipewire \
-            curl openssl bzip2 tar python
+            curl openssl bzip2 tar python x264
 
       - name: Build and test Linux host
         run: |
@@ -207,9 +207,9 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-linux-asan --parallel --target \
-            test_proc test_tailhttp_guards test_wol test_capture_fit test_input_keymap test_input_xkb test_transfer_pacer test_update_check test_panel_browser
+            test_proc test_tailhttp_guards test_wol test_capture_fit test_input_keymap test_input_xkb test_transfer_pacer test_update_check test_panel_browser test_encoder_x264
           ctest --test-dir build-linux-asan --output-on-failure \
-            -R "^(test_proc|test_tailhttp_guards|test_wol|test_capture_fit|test_input_keymap|test_input_xkb|test_transfer_pacer|test_update_check|test_panel_browser)$"
+            -R "^(test_proc|test_tailhttp_guards|test_wol|test_capture_fit|test_input_keymap|test_input_xkb|test_transfer_pacer|test_update_check|test_panel_browser|test_encoder_x264)$"
 
   macos-tests:
     name: macOS HostHTTPServerTests

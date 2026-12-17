@@ -8,6 +8,10 @@ TailRemote links against the following third-party open-source library:
 |---|---|---|---|
 | **Mbed TLS** | macOS, Windows | Apache-2.0 OR GPL-2.0-or-later | https://github.com/Mbed-TLS/mbedtls |
 
+### Optional System Libraries (Not Bundled)
+
+- **x264** (Linux, GPL-2.0-or-later, https://www.videolan.org/developers/x264.html): `libx264` is loaded at runtime, when installed, to encode H.264 on the CPU on machines without NVENC or VA-API.
+
 ### Optional Runtime Downloads (Not Bundled)
 
 - **Virtual Display Driver** (Windows, MIT, https://github.com/VirtualDrivers/Virtual-Display-Driver): optionally downloaded and installed on demand when the user enables virtual displays.

@@ -12,6 +12,7 @@ optdepends=(
     'libnotify: desktop connection notifications via notify-send'
     'waybar: Omarchy status bar module'
     'tailscale: zero-config Tailnet HTTPS access'
+    'x264: CPU H.264 encoding on machines without NVENC or VA-API'
 )
 provides=('tailremote')
 conflicts=('tailremote')

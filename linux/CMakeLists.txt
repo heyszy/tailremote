@@ -17,6 +17,11 @@ pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+# Only x264.h is needed to build; libx264 itself is loaded at runtime.
+pkg_check_modules(X264 QUIET x264)
+if(NOT X264_FOUND)
+  message(WARNING "x264 not found: building without the software H.264 encoder")
+endif()
 
 set(TR_WL_GENERATED_HDRS "")
 set(TR_WL_GENERATED_SRCS "")
@@ -189,8 +194,39 @@ if(PIPEWIRE_FOUND)
   target_link_libraries(tailremote PRIVATE PkgConfig::PIPEWIRE)
 endif()
 
+# The software encoder converts pixels on the CPU; -Os would leave those loops scalar.
+set(TR_X264_SOURCES
+  src/encoder/tr_encoder_x264.c
+  src/encoder/tr_i420_convert.c
+)
+set_source_files_properties(src/encoder/tr_i420_convert.c PROPERTIES COMPILE_OPTIONS "-O3")
+if(X264_FOUND)
+  target_sources(tailremote PRIVATE ${TR_X264_SOURCES})
+  target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_X264=1)
+  target_include_directories(tailremote PRIVATE ${X264_INCLUDE_DIRS})
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
+  if(X264_FOUND)
+    add_executable(test_encoder_x264
+      tests/test_encoder_x264.c
+      src/encoder/tr_encoder.c
+      src/encoder/tr_encoder_nvenc.c
+      src/encoder/tr_encoder_nvenc_probe.c
+      ${TR_X264_SOURCES}
+    )
+    target_include_directories(test_encoder_x264 PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      ${X264_INCLUDE_DIRS}
+    )
+    target_compile_definitions(test_encoder_x264 PRIVATE _GNU_SOURCE TAILREMOTE_HAS_X264=1)
+    target_compile_options(test_encoder_x264 PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(test_encoder_x264 PRIVATE dl pthread)
+    add_test(NAME test_encoder_x264 COMMAND test_encoder_x264)
+  endif()
+
   add_executable(test_transfer_pacer tests/test_transfer_pacer.c)
   add_test(NAME test_transfer_pacer COMMAND test_transfer_pacer)
 

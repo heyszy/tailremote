@@ -143,11 +143,12 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         tr_jb_t jb;
         tr_jb_init(&jb, 512);
         tr_jb_obj_begin(&jb);
-        tr_jb_kv_str(&jb, "encoderImplementation", s->backend[0] ? s->backend : "vaapi");
-        tr_jb_kv_bool(&jb, "powerEfficientEncoder", true);
+        tr_jb_kv_str(&jb, "encoderImplementation", s->backend[0] ? s->backend : (s->software_encoder ? "x264" : "vaapi"));
+        tr_jb_kv_bool(&jb, "powerEfficientEncoder",
+                      s->backend[0] ? strncmp(s->backend, "x264", 4) != 0 : !s->software_encoder);
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
-        tr_jb_kv_uint(&jb, "frameWidth", s->frame_width);
-        tr_jb_kv_uint(&jb, "frameHeight", s->frame_height);
+        tr_jb_kv_uint(&jb, "frameWidth", s->encoded_width);
+        tr_jb_kv_uint(&jb, "frameHeight", s->encoded_height);
         tr_jb_kv_uint(&jb, "targetBitrate",
                       rstats.target_bitrate_bps ? rstats.target_bitrate_bps : s->target_bitrate_bps);
         tr_jb_kv_uint(&jb, "maxBitrate", s->max_bitrate_bps);
@@ -224,7 +225,7 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         }
         int new_fps = s->fps;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
-        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) s->fps = new_fps;
+        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) tr_host_set_session_fps(s, new_fps);
         if (tr_jv_bool(tr_jv_get(body, "updateBitrate"), false)) {
             uint32_t cap = s->max_bitrate_bps;
             if (tr_host_parse_bitrate_limit(body, &cap)) {
@@ -272,7 +273,7 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         }
         int new_fps = s->fps;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
-        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) s->fps = new_fps;
+        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) tr_host_set_session_fps(s, new_fps);
         pthread_mutex_lock(&s->media_mu);
         tr_capture_t *old_cap = s->cap;
         s->cap = NULL;

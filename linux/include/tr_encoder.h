@@ -37,7 +37,10 @@ typedef void (*tr_packet_cb)(const tr_encoded_pkt_t *pkt, void *userdata);
 
 typedef struct tr_encoder tr_encoder_t;
 
-/* Create hardware encoder (auto-selects NVENC on NVIDIA, VA-API on Intel/AMD). */
+/* Frame-rate cap of the CPU encoder; it also limits its output to 1280x720 worth of pixels. */
+#define TR_SOFTWARE_ENCODER_MAX_FPS 30
+
+/* Create an encoder: NVENC on NVIDIA, VA-API on Intel/AMD, else libx264 on the CPU. */
 tr_encoder_t *tr_encoder_create(const tr_encoder_cfg_t *cfg,
                                 tr_packet_cb on_pkt, void *userdata);
 
@@ -47,21 +50,28 @@ int tr_encoder_encode(tr_encoder_t *enc, const tr_frame_t *frame, bool force_idr
 /* Update target bitrate dynamically (called from TailRTC BWE callback). Returns 0 on success. */
 int tr_encoder_set_bitrate(tr_encoder_t *enc, uint32_t bitrate_bps);
 
-/* Human-readable backend tag for diagnostics ("nvenc_h264", "nvenc_hevc", "vaapi_h264", "vaapi_hevc"). */
+/* Human-readable backend tag for diagnostics ("nvenc_h264", "nvenc_hevc", "vaapi_h264", "vaapi_hevc",
+ * "x264_h264"). */
 const char *tr_encoder_backend_name(const tr_encoder_t *enc);
+
+/* Size of the encoded picture, which can be smaller than cfg->width x cfg->height. */
+void tr_encoder_output_size(const tr_encoder_t *enc, uint32_t *width, uint32_t *height);
 
 /* Probe whether a hardware HEVC encoder is available on this machine. */
 bool tr_encoder_supports_hevc(void);
 
 typedef struct {
-    const char *backend; /* "nvenc", "vaapi", or "none" */
+    const char *backend; /* "nvenc", "vaapi", "x264", or "none" */
     bool h264;
     bool hevc;
     char vendor[64];
 } tr_encoder_probe_t;
 
-/* Probe available hardware encoder backend, codecs, and driver vendor. */
+/* Probe the preferred available encoder backend, its codecs, and driver vendor. */
 void tr_encoder_probe(tr_encoder_probe_t *out);
+
+/* True when no hardware encoder is available and sessions will use the CPU encoder. */
+bool tr_encoder_is_software_only(void);
 
 void tr_encoder_destroy(tr_encoder_t *enc);
 
