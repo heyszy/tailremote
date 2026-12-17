@@ -14,6 +14,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINAR
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
+pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
@@ -90,7 +91,7 @@ target_compile_options(tailhttp PRIVATE
 target_link_options(tailhttp INTERFACE
   $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
 )
-target_link_libraries(tailhttp PRIVATE pthread)
+target_link_libraries(tailhttp PRIVATE pthread PkgConfig::ZLIB)
 
 set(TR_WOL_SOURCES
   src/wol/tr_wol.c

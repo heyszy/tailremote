@@ -150,7 +150,7 @@ static void on_request_cb(tailhttp_conn_t *conn, const tailhttp_req_t *req, void
     }
 
     if (strcmp(req->method, "GET") == 0) {
-        tailhttp_serve_static(conn, ctx->web_dir, req->path);
+        tailhttp_serve_static(conn, ctx->web_dir, req);
         return;
     }
 

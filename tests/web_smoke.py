@@ -24,6 +24,7 @@ from typing import Any
 
 if __package__:
     from .e2e.smoke.cdp import CDPClient
+    from .e2e.smoke.web_boot import check_boot_screen
     from .e2e.smoke.web_harness import (
         MOCK_STATUS,
         Diagnostics,
@@ -33,6 +34,7 @@ if __package__:
     )
 else:
     from e2e.smoke.cdp import CDPClient
+    from e2e.smoke.web_boot import check_boot_screen
     from e2e.smoke.web_harness import (
         MOCK_STATUS,
         Diagnostics,
@@ -630,6 +632,8 @@ def main() -> int:
                 for err in errors:
                     print(f"  - {err}", file=sys.stderr)
                 return 1
+
+            check_boot_screen(cdp, web_dir)
 
             elapsed = time.monotonic() - start
             print(f"web_smoke.py: PASS ({elapsed:.2f}s, 0 console/page/HTTP errors)")

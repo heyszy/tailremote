@@ -60,13 +60,17 @@ int tailhttp_stream_body(tailhttp_conn_t *conn, tailhttp_body_chunk_cb cb, void 
 
 int tailhttp_send_bytes(tailhttp_conn_t *conn, int status, const char *content_type,
                         const void *data, size_t len, const char *extra_headers);
+/* Like tailhttp_send_bytes(), gzip-encoded when the client accepts it. */
+int tailhttp_send_text(tailhttp_conn_t *conn, const tailhttp_req_t *req, int status,
+                       const char *content_type, const void *data, size_t len,
+                       const char *extra_headers);
 int tailhttp_send_json(tailhttp_conn_t *conn, int status, const char *json, size_t len,
                        const char *extra_headers);
 int tailhttp_send_error(tailhttp_conn_t *conn, int status, const char *message,
                         const char *code, bool auth_required);
 int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *content_type,
                        const char *extra_headers);
-int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char *req_path);
+int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const tailhttp_req_t *req);
 
 bool tailhttp_const_time_eq(const char *a, const char *b);
 bool tailhttp_origin_matches(const char *origin_hdr, const char *expected_origin);

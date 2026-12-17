@@ -9,7 +9,6 @@
     <link rel="manifest" href="/viewer.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/icon-180.png" />
-    <link rel="stylesheet" href="/style.css" />
     <link rel="modulepreload" href="/app.js" />
     <link rel="modulepreload" href="/api.js" />
     <link rel="modulepreload" href="/codec.js" />
@@ -35,9 +34,142 @@
         window.__trStatusFetch.catch(() => {});
       }
     </script>
-    <script type="module" src="/app.js"></script>
+    <style>
+      html { background: #09090b; }
+      #boot {
+        position: fixed;
+        z-index: 1000;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        padding: 24px;
+        text-align: center;
+        font: 15px/1.45 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        color: #f4f4f5;
+        background: #09090b;
+      }
+      #bootSpinner {
+        width: 24px;
+        height: 24px;
+        box-sizing: border-box;
+        border: 2.5px solid rgba(255, 255, 255, 0.18);
+        border-top-color: #60a5fa;
+        border-radius: 50%;
+        animation: bootSpin 0.8s linear infinite;
+      }
+      #boot.failed #bootSpinner { display: none; }
+      #bootText { margin: 0; max-width: 320px; }
+      #bootReload {
+        padding: 10px 20px;
+        font: inherit;
+        font-weight: 600;
+        color: #fff;
+        background: #2563eb;
+        border: 0;
+        border-radius: 10px;
+      }
+      #bootReload[hidden] { display: none; }
+      @keyframes bootSpin { to { transform: rotate(360deg); } }
+    </style>
   </head>
   <body class="view-mode">
+    <!-- Everything #boot needs is inline, so it shows before style.css and app.js arrive and still works if they never do. -->
+    <div id="boot">
+      <div id="bootSpinner" aria-hidden="true"></div>
+      <p id="bootText" role="status">Loading…</p>
+      <button type="button" id="bootReload" hidden>Reload</button>
+    </div>
+    <script>
+      (() => {
+        const TEXT = {
+          en: ['Loading…', 'Still loading. The connection is slow.', 'The page could not load. Check your network and try again.', 'Reload'],
+          'zh-Hans': ['正在加载…', '仍在加载，网络较慢。', '页面加载失败。请检查网络后重试。', '重新加载'],
+          'zh-Hant': ['正在載入…', '仍在載入，網路較慢。', '頁面載入失敗。請檢查網路後重試。', '重新載入'],
+          ja: ['読み込み中…', '読み込みを続けています。接続が低速です。', 'ページを読み込めませんでした。ネットワークを確認して、もう一度お試しください。', '再読み込み'],
+          ko: ['불러오는 중…', '아직 불러오는 중입니다. 연결이 느립니다.', '페이지를 불러오지 못했습니다. 네트워크를 확인하고 다시 시도하세요.', '새로고침'],
+          de: ['Wird geladen…', 'Wird noch geladen. Die Verbindung ist langsam.', 'Die Seite konnte nicht geladen werden. Prüfe dein Netzwerk und versuche es erneut.', 'Neu laden'],
+          fr: ['Chargement…', 'Chargement en cours. La connexion est lente.', 'Impossible de charger la page. Vérifiez votre réseau et réessayez.', 'Recharger'],
+          es: ['Cargando…', 'Sigue cargando. La conexión es lenta.', 'No se pudo cargar la página. Comprueba la red e inténtalo de nuevo.', 'Recargar'],
+          pt: ['Carregando…', 'Ainda carregando. A conexão está lenta.', 'Não foi possível carregar a página. Verifique sua rede e tente novamente.', 'Recarregar'],
+        };
+        const pick = (raw) => {
+          const s = String(raw).toLowerCase();
+          if (s.startsWith('zh')) return /hant|tw|hk|mo/.test(s) ? 'zh-Hant' : 'zh-Hans';
+          const base = s.split(/[-_]/)[0];
+          return TEXT[base] ? base : '';
+        };
+        const lang = (navigator.languages || [navigator.language]).map(pick).find(Boolean) || 'en';
+        const RETRY_MS = [500, 2000, 5000];
+        const boot = document.getElementById('boot');
+        const text = document.getElementById('bootText');
+        const reload = document.getElementById('bootReload');
+        const missing = new Set();
+        let appReady = false;
+        let finished = false;
+
+        const say = (index, offerReload) => {
+          text.textContent = TEXT[lang][index];
+          reload.hidden = !offerReload;
+        };
+        const fail = () => {
+          if (finished) return;
+          clearTimeout(slowTimer);
+          boot.classList.add('failed');
+          say(2, true);
+        };
+        const finish = () => {
+          if (finished || !appReady || missing.size) return;
+          finished = true;
+          clearTimeout(slowTimer);
+          removeEventListener('error', onError, true);
+          boot.remove();
+        };
+        const retry = (el) => {
+          const url = el.dataset.boot;
+          const attempt = Number(el.dataset.attempt || 0);
+          missing.add(url);
+          if (attempt >= RETRY_MS.length) return fail();
+          setTimeout(() => {
+            const next = document.createElement(el.localName);
+            for (const { name, value } of el.attributes) next.setAttribute(name, value);
+            next.dataset.attempt = attempt + 1;
+            // A new URL keeps the browser from replaying the failed load.
+            next[el.localName === 'link' ? 'href' : 'src'] = url + '?retry=' + (attempt + 1);
+            next.onload = () => {
+              missing.delete(url);
+              finish();
+              // The viewer may have measured itself while it was still unstyled.
+              if (el.localName === 'link') dispatchEvent(new Event('resize'));
+            };
+            el.replaceWith(next);
+          }, RETRY_MS[attempt]);
+        };
+        function onError(e) {
+          if (e.target === window) {
+            // app.js arrived but crashed before the viewer was up.
+            if (!appReady && /\.js(\?|$)/.test(e.filename) && e.filename.startsWith(location.origin)) fail();
+          } else if (e.target.dataset && e.target.dataset.boot) {
+            retry(e.target);
+          }
+        }
+
+        const slowTimer = setTimeout(() => say(1, true), 15000);
+        say(0, false);
+        reload.textContent = TEXT[lang][3];
+        reload.onclick = () => location.reload();
+        addEventListener('error', onError, true);
+        window.__trBooted = () => {
+          appReady = true;
+          finish();
+        };
+      })();
+    </script>
+    <!-- In the body on purpose: in the head it would hold back the first paint, and module scripts still wait for it here. -->
+    <link rel="stylesheet" href="/style.css" data-boot="/style.css" />
+    <script type="module" src="/app.js" data-boot="/app.js"></script>
     <main id="viewer" hidden>
       <div id="stage" tabindex="0" aria-label="Remote desktop" data-i18n-aria="stage.aria">
         <div id="desktopExtent" aria-hidden="true" hidden></div>

@@ -17,6 +17,11 @@
 #endif
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
+
+/* Larger static files keep the sendfile() path; everything in web/ is far below this. */
+#define STATIC_INLINE_MAX (1024 * 1024)
+#define GZIP_MIN_BYTES 512
 
 typedef struct {
     pthread_mutex_t mu;
@@ -230,7 +235,7 @@ int tailhttp_send_bytes(tailhttp_conn_t *conn, int status, const char *content_t
     if (!keep) conn->keep_alive = false;
     conn->response_sent = true;
     bool no_body_status = (status == 204 || status == 304);
-    bool omit_cl = (status == 204);
+    bool omit_cl = no_body_status;
     bool suppress_body = conn->is_head || no_body_status;
     char cl_hdr[64] = "";
     if (!omit_cl) {
@@ -306,6 +311,67 @@ int tailhttp_send_error(tailhttp_conn_t *conn, int status, const char *message,
     int rc = tailhttp_send_json(conn, status, json ? json : "{\"error\":\"Error\"}",
                                json ? len : 17, NULL);
     free(json);
+    return rc;
+}
+
+static bool accepts_gzip(const tailhttp_req_t *req) {
+    const char *p = req ? tailhttp_header(req, "Accept-Encoding") : NULL;
+    while (p && *p) {
+        p += strspn(p, " \t,");
+        size_t item_len = strcspn(p, ",");
+        size_t name_len = strcspn(p, " \t;,");
+        if (name_len == 4 && strncasecmp(p, "gzip", 4) == 0) {
+            const char *q = memchr(p, '=', item_len);
+            return !q || strtod(q + 1, NULL) > 0.0;
+        }
+        p += item_len;
+    }
+    return false;
+}
+
+static void *gzip_bytes(const void *data, size_t len, size_t *out_len) {
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    /* windowBits 15 + 16 selects the gzip wrapper. */
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return NULL;
+    }
+    uLong cap = deflateBound(&zs, (uLong)len);
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (out) {
+        zs.next_in = (Bytef *)data;
+        zs.avail_in = (uInt)len;
+        zs.next_out = out;
+        zs.avail_out = (uInt)cap;
+        if (deflate(&zs, Z_FINISH) == Z_STREAM_END) {
+            *out_len = zs.total_out;
+        } else {
+            free(out);
+            out = NULL;
+        }
+    }
+    deflateEnd(&zs);
+    return out;
+}
+
+int tailhttp_send_text(tailhttp_conn_t *conn, const tailhttp_req_t *req, int status,
+                       const char *content_type, const void *data, size_t len,
+                       const char *extra_headers) {
+    char extra[2048];
+    const char *base = extra_headers ? extra_headers : "";
+    size_t gz_len = 0;
+    void *gz = (data && len >= GZIP_MIN_BYTES && len <= STATIC_INLINE_MAX && accepts_gzip(req))
+        ? gzip_bytes(data, len, &gz_len)
+        : NULL;
+    bool use_gz = gz && gz_len < len;
+    int n = snprintf(extra, sizeof(extra), "%sVary: Accept-Encoding\r\n%s", base,
+                     use_gz ? "Content-Encoding: gzip\r\n" : "");
+    int rc = -1;
+    if (n > 0 && (size_t)n < sizeof(extra)) {
+        rc = tailhttp_send_bytes(conn, status, content_type, use_gz ? gz : data,
+                                 use_gz ? gz_len : len, extra);
+    }
+    free(gz);
     return rc;
 }
 
@@ -444,8 +510,75 @@ int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *
 #endif
 }
 
-int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char *req_path) {
-    if (!conn || !web_dir || !req_path || conn->response_sent || conn->send_failed) return -1;
+static bool mime_is_text(const char *mime) {
+    return strncmp(mime, "text/", 5) == 0 || strstr(mime, "javascript") != NULL ||
+           strstr(mime, "json") != NULL || strstr(mime, "xml") != NULL;
+}
+
+static uint8_t *read_small_file(const char *path, size_t *out_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    uint8_t *buf = NULL;
+    size_t got = 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        st.st_size <= STATIC_INLINE_MAX) {
+        buf = (uint8_t *)malloc((size_t)st.st_size);
+        while (buf && got < (size_t)st.st_size) {
+            ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                free(buf);
+                buf = NULL;
+                break;
+            }
+            got += (size_t)r;
+        }
+    }
+    close(fd);
+    *out_len = got;
+    return buf;
+}
+
+/* Hashing the content rather than trusting mtime keeps the tag right across packages,
+ * which may ship different files with the same timestamp. */
+static uint64_t fnv1a64(const uint8_t *data, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ data[i]) * 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/* Returns 1 when the file has to go through tailhttp_send_file() instead. */
+static int serve_small_static(tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                              const char *path, const char *mime) {
+    size_t len = 0;
+    uint8_t *data = read_small_file(path, &len);
+    if (!data) return 1;
+
+    char etag[32];
+    snprintf(etag, sizeof(etag), "\"%016llx\"", (unsigned long long)fnv1a64(data, len));
+    char extra[128];
+    /* Weak, because the gzip and identity bodies share one tag. */
+    snprintf(extra, sizeof(extra), "Cache-Control: no-cache\r\nETag: W/%s\r\n", etag);
+
+    const char *seen = tailhttp_header(req, "If-None-Match");
+    int rc;
+    if (seen && (strcmp(seen, "*") == 0 || strstr(seen, etag) != NULL)) {
+        rc = tailhttp_send_bytes(conn, 304, mime, NULL, 0, extra);
+    } else if (mime_is_text(mime)) {
+        rc = tailhttp_send_text(conn, req, 200, mime, data, len, extra);
+    } else {
+        rc = tailhttp_send_bytes(conn, 200, mime, data, len, extra);
+    }
+    free(data);
+    return rc;
+}
+
+int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const tailhttp_req_t *req) {
+    if (!conn || !web_dir || !req || conn->response_sent || conn->send_failed) return -1;
+    const char *req_path = req->path;
     if (strstr(req_path, "..") != NULL || strchr(req_path, '\\') != NULL) {
         return tailhttp_send_error(conn, 403, "Forbidden", NULL, false);
     }
@@ -473,6 +606,9 @@ int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char
     }
 
     const char *mime = tailhttp_mime_for_path(resolved);
+    int rc = serve_small_static(conn, req, resolved, mime);
+    if (rc <= 0) return rc;
+
     const char *extra = "Cache-Control: no-cache\r\n";
     if (tailhttp_send_file(conn, resolved, mime, extra) != 0) {
         if (!conn->response_sent) {
