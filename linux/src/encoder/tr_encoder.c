@@ -148,6 +148,15 @@ const char *tr_encoder_backend_name(const tr_encoder_t *enc) {
     return enc->ops->backend_name(enc->impl);
 }
 
+bool tr_encoder_is_software(const tr_encoder_t *enc) {
+#ifdef TAILREMOTE_HAS_X264
+    return enc && enc->ops == &k_x264_ops;
+#else
+    (void)enc;
+    return false;
+#endif
+}
+
 void tr_encoder_output_size(const tr_encoder_t *enc, uint32_t *width, uint32_t *height) {
     *width  = enc ? enc->width : 0;
     *height = enc ? enc->height : 0;

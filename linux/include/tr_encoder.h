@@ -54,6 +54,9 @@ int tr_encoder_set_bitrate(tr_encoder_t *enc, uint32_t bitrate_bps);
  * "x264_h264"). */
 const char *tr_encoder_backend_name(const tr_encoder_t *enc);
 
+/* Whether this encoder runs on the CPU (libx264). */
+bool tr_encoder_is_software(const tr_encoder_t *enc);
+
 /* Size of the encoded picture, which can be smaller than cfg->width x cfg->height. */
 void tr_encoder_output_size(const tr_encoder_t *enc, uint32_t *width, uint32_t *height);
 

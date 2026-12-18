@@ -90,7 +90,7 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
          * encoder probes fine but rejects this configuration. Trust the first encoder we get,
          * and only once: a rebuild at the new rate may pick another backend, and following it
          * again could flip between the two forever. */
-        const bool software = bname && strcmp(bname, "x264") == 0;
+        const bool software = tr_encoder_is_software(s->enc);
         const bool settled = s->encoder_settled;
         s->encoder_settled = true;
         if (!settled && software != atomic_load(&s->software_encoder)) {

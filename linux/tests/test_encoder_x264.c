@@ -322,6 +322,9 @@ static void test_dispatch(void) {
     tr_encoder_t *enc = tr_encoder_create(&cfg, on_packet, &s);
     CHECK(enc);
     CHECK(strcmp(tr_encoder_backend_name(enc), "x264_h264") == 0);
+    /* The host keys the 30 fps cap and SHM capture off this; it must agree with the probe. */
+    CHECK(tr_encoder_is_software(enc));
+    CHECK(!tr_encoder_is_software(NULL));
     uint32_t w = 0, h = 0;
     tr_encoder_output_size(enc, &w, &h);
     CHECK(w == 1280 && h == 720);
