@@ -4,6 +4,7 @@
 
 #include "tr_encoder.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -187,10 +188,19 @@ void tr_encoder_probe(tr_encoder_probe_t *out) {
 #endif
 }
 
-bool tr_encoder_is_software_only(void) {
+/* Probing NVENC builds a CUDA context and opens an encode session, so do it once per process. */
+static pthread_once_t g_probe_once = PTHREAD_ONCE_INIT;
+static bool g_software_only;
+
+static void probe_once(void) {
     tr_encoder_probe_t probe;
     tr_encoder_probe(&probe);
-    return strcmp(probe.backend, "x264") == 0;
+    g_software_only = strcmp(probe.backend, "x264") == 0;
+}
+
+bool tr_encoder_is_software_only(void) {
+    pthread_once(&g_probe_once, probe_once);
+    return g_software_only;
 }
 
 void tr_encoder_destroy(tr_encoder_t *enc) {

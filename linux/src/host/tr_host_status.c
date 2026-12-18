@@ -95,7 +95,7 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         tr_jb_kv_str(&jb, "iceState", rstats.ice_connected ? "connected" : "checking");
         tr_jb_kv_uint(&jb, "width", s->encoded_width);
         tr_jb_kv_uint(&jb, "height", s->encoded_height);
-        tr_jb_kv_int(&jb, "fps", s->fps);
+        tr_jb_kv_int(&jb, "fps", tr_host_session_fps(s));
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
         if (s->backend[0]) tr_jb_kv_str(&jb, "encoder", s->backend);
         tr_jb_kv_str(&jb, "capture", atomic_load(&s->capture_dmabuf) ? "dmabuf" : "shm");

@@ -143,16 +143,16 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         tr_jb_t jb;
         tr_jb_init(&jb, 512);
         tr_jb_obj_begin(&jb);
-        tr_jb_kv_str(&jb, "encoderImplementation", s->backend[0] ? s->backend : (s->software_encoder ? "x264" : "vaapi"));
+        tr_jb_kv_str(&jb, "encoderImplementation", s->backend[0] ? s->backend : (atomic_load(&s->software_encoder) ? "x264" : "vaapi"));
         tr_jb_kv_bool(&jb, "powerEfficientEncoder",
-                      s->backend[0] ? strncmp(s->backend, "x264", 4) != 0 : !s->software_encoder);
+                      s->backend[0] ? strncmp(s->backend, "x264", 4) != 0 : !atomic_load(&s->software_encoder));
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
         tr_jb_kv_uint(&jb, "frameWidth", s->encoded_width);
         tr_jb_kv_uint(&jb, "frameHeight", s->encoded_height);
         tr_jb_kv_uint(&jb, "targetBitrate",
                       rstats.target_bitrate_bps ? rstats.target_bitrate_bps : s->target_bitrate_bps);
         tr_jb_kv_uint(&jb, "maxBitrate", s->max_bitrate_bps);
-        tr_jb_kv_int(&jb, "captureFps", s->fps);
+        tr_jb_kv_int(&jb, "captureFps", tr_host_session_fps(s));
         tr_jb_kv_double(&jb, "totalEncodeTime", s->total_encode_sec);
         tr_jb_kv_str(&jb, "error", s->last_error);
         if (npath[0]) tr_jb_kv_str(&jb, "networkPath", npath);

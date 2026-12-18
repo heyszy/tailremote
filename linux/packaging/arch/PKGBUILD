@@ -12,7 +12,6 @@ optdepends=(
     'libnotify: desktop notifications via notify-send'
     'waybar: Omarchy status bar module'
     'tailscale: Tailnet HTTPS access'
-    'x264: CPU H.264 encoding on machines without NVENC or VA-API'
 )
 install=tailremote.install
 options=('!debug')
@@ -36,6 +35,13 @@ check() {
 
 package() {
     local root="${TAILREMOTE_SRC_DIR:-${startdir}/../../..}"
+    # The host dlopen()s the exact libx264 ABI it was built against; depend on that one so
+    # an x264 soname bump makes pacman ask for a rebuild instead of breaking CPU encoding.
+    local x264_abi
+    x264_abi="$(grep -aoE 'libx264\.so\.[0-9]+' "${srcdir}/build/tailremote" | head -n1)"
+    if [[ -n "${x264_abi}" ]]; then
+        depends+=("libx264.so=${x264_abi##*.}")
+    fi
     install -Dm755 "${srcdir}/build/tailremote" "${pkgdir}/usr/bin/tailremote"
     strip --strip-all -R .comment -R .note.gnu.gold-version -R .note.ABI-tag \
         "${pkgdir}/usr/bin/tailremote"

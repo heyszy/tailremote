@@ -42,7 +42,7 @@ typedef struct tr_session {
     char display_id[64];
     char host_ip[64];
     bool direct;
-    int fps;
+    int fps; /* as requested; read it through tr_host_session_fps() */
     uint32_t max_bitrate_bps;
     bool show_cursor;
     bool audio_enabled;
@@ -51,7 +51,10 @@ typedef struct tr_session {
     uint32_t max_capture_width;
     uint32_t max_capture_height;
     int enc_fps;
-    bool software_encoder; /* no hardware encoder: capture to SHM at a capped frame rate */
+    bool encoder_settled; /* software_encoder was checked against a real encoder; media_mu */
+    /* The CPU encoder is in use: capture to SHM at a capped frame rate. Set from the probe,
+     * then corrected by the capture thread once the encoder exists. */
+    atomic_bool software_encoder;
 
     struct tr_host *host;
     tailrtc_t *rtc;
@@ -165,6 +168,7 @@ void tr_host_handle_wake(tr_host_t *host, tailhttp_conn_t *conn,
 
 /* tr_host_media.c */
 void tr_host_set_session_fps(tr_session_t *s, int fps);
+int tr_host_session_fps(const tr_session_t *s);
 tailrtc_t *tr_host_create_rtc(tr_session_t *s);
 tr_capture_t *tr_host_create_capture(tr_session_t *s);
 void tr_host_start_audio(tr_session_t *s);

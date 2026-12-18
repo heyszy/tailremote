@@ -70,7 +70,8 @@ typedef struct {
 /* Probe the preferred available encoder backend, its codecs, and driver vendor. */
 void tr_encoder_probe(tr_encoder_probe_t *out);
 
-/* True when no hardware encoder is available and sessions will use the CPU encoder. */
+/* Whether the CPU encoder is the only one available. Probed once, on the first call;
+ * a session still has to check which backend tr_encoder_create() actually picked. */
 bool tr_encoder_is_software_only(void);
 
 void tr_encoder_destroy(tr_encoder_t *enc);

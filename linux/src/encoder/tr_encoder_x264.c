@@ -13,6 +13,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,6 +80,12 @@ static bool x264_lib_load(x264_lib_t *l) {
     memset(l, 0, sizeof(*l));
     l->so = dlopen(TR_X264_SONAME, RTLD_LAZY | RTLD_LOCAL);
     if (!l->so) {
+        /* Usually x264 was upgraded to a new ABI and TailRemote needs a rebuild. */
+        static atomic_flag logged = ATOMIC_FLAG_INIT;
+        const char *err = dlerror();
+        if (!atomic_flag_test_and_set(&logged)) {
+            fprintf(stderr, "[x264] CPU encoder unavailable: %s\n", err ? err : TR_X264_SONAME);
+        }
         return false;
     }
 #define LOAD(field, sym)                                         \

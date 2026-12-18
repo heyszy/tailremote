@@ -335,7 +335,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     snprintf(s->display_id, sizeof(s->display_id), "%s", display_id);
     snprintf(s->host_ip, sizeof(s->host_ip), "%s", host_ips[0]);
     s->direct = is_direct_req;
-    s->software_encoder = tr_encoder_is_software_only();
+    atomic_init(&s->software_encoder, tr_encoder_is_software_only());
     tr_host_set_session_fps(s, fps);
     s->max_bitrate_bps = max_bps;
     s->target_bitrate_bps = max_bps > 12000000u ? 12000000u : max_bps;
