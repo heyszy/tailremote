@@ -93,9 +93,9 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         tr_jb_kv_bool(&jb, "direct", s->direct);
         tr_jb_kv_str(&jb, "connectionState", rstats.connected ? "connected" : "connecting");
         tr_jb_kv_str(&jb, "iceState", rstats.ice_connected ? "connected" : "checking");
-        tr_jb_kv_uint(&jb, "width", s->frame_width);
-        tr_jb_kv_uint(&jb, "height", s->frame_height);
-        tr_jb_kv_int(&jb, "fps", s->fps);
+        tr_jb_kv_uint(&jb, "width", s->encoded_width);
+        tr_jb_kv_uint(&jb, "height", s->encoded_height);
+        tr_jb_kv_int(&jb, "fps", tr_host_session_fps(s));
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
         if (s->backend[0]) tr_jb_kv_str(&jb, "encoder", s->backend);
         tr_jb_kv_str(&jb, "capture", atomic_load(&s->capture_dmabuf) ? "dmabuf" : "shm");
@@ -300,7 +300,7 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
 
     char *script_pos = strstr(html, "<script");
     if (!script_pos) {
-        tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8", html, (size_t)r,
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r,
                            extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
         free(html);
         return;
@@ -313,7 +313,7 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
     free(status_json);
 
     if (!safe_json) {
-        tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8", html, (size_t)r,
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r,
                            extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
         free(html);
         return;
@@ -333,11 +333,11 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
         memcpy(w, suffix, strlen(suffix)); w += strlen(suffix);
         memcpy(w, script_pos, tail_len); w += tail_len;
         *w = '\0';
-        tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8", out, total,
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", out, total,
                            extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
         free(out);
     } else {
-        tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8", html, (size_t)r,
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r,
                            extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
     }
     free(safe_json);

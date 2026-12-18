@@ -78,6 +78,7 @@ const DEFAULTS = {
 };
 
 startViewer();
+window.__trBooted?.();
 
 function startViewer() {
   initLanguage();

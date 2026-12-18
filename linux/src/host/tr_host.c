@@ -566,6 +566,9 @@ int tr_host_start(tr_host_t *host) {
         }
     }
 
+    /* Probe the encoders now, not inside the first offer and not while sessions hold NVENC. */
+    (void)tr_encoder_is_software_only();
+
     tr_tailscale_query(&host->ts, host->cfg.https_port);
     if (host->ts.hostname[0]) {
         snprintf(host->hostname, sizeof(host->hostname), "%s", host->ts.hostname);

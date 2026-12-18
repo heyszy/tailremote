@@ -592,7 +592,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
 
-    tailhttp_serve_static(conn, host->web_dir, req->path);
+    tailhttp_serve_static(conn, host->web_dir, req);
 }
 
 static void host_on_request(tailhttp_conn_t *conn, const tailhttp_req_t *req, void *userdata) {

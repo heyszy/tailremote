@@ -4,6 +4,7 @@
 
 #include "tr_encoder.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -27,6 +28,18 @@ extern bool tr_vaapi_supports_hevc(void);
 extern bool tr_vaapi_probe(bool *has_h264, bool *has_hevc, char *vendor_out, size_t vendor_cap);
 #endif
 
+#ifdef TAILREMOTE_HAS_X264
+/* libx264 software backend entrypoints (tr_encoder_x264.c) */
+extern void *tr_x264_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *userdata);
+extern int tr_x264_encode(void *ctx, const tr_frame_t *frame, bool force_idr);
+extern int tr_x264_set_bitrate(void *ctx, uint32_t bitrate_bps);
+extern void tr_x264_output_size(const void *ctx, uint32_t *width, uint32_t *height);
+extern const char *tr_x264_backend_name(const void *ctx);
+extern void tr_x264_destroy(void *ctx);
+extern bool tr_x264_supports_hevc(void);
+extern bool tr_x264_probe(bool *has_h264, bool *has_hevc, char *vendor_out, size_t vendor_cap);
+#endif
+
 typedef struct tr_encoder_ops {
     void *(*create)(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *userdata);
     int (*encode)(void *ctx, const tr_frame_t *frame, bool force_idr);
@@ -34,6 +47,7 @@ typedef struct tr_encoder_ops {
     const char *(*backend_name)(const void *ctx);
     void (*destroy)(void *ctx);
     bool (*supports_hevc)(void);
+    void (*output_size)(const void *ctx, uint32_t *width, uint32_t *height); /* NULL: as configured */
 } tr_encoder_ops_t;
 
 static const tr_encoder_ops_t k_nvenc_ops = {
@@ -56,16 +70,33 @@ static const tr_encoder_ops_t k_vaapi_ops = {
 };
 #endif
 
+#ifdef TAILREMOTE_HAS_X264
+static const tr_encoder_ops_t k_x264_ops = {
+    .create        = tr_x264_create,
+    .encode        = tr_x264_encode,
+    .set_bitrate   = tr_x264_set_bitrate,
+    .backend_name  = tr_x264_backend_name,
+    .destroy       = tr_x264_destroy,
+    .supports_hevc = tr_x264_supports_hevc,
+    .output_size   = tr_x264_output_size,
+};
+#endif
+
 static const tr_encoder_ops_t *const k_backends[] = {
     &k_nvenc_ops,
 #ifdef TAILREMOTE_HAS_VAAPI
     &k_vaapi_ops,
+#endif
+#ifdef TAILREMOTE_HAS_X264
+    &k_x264_ops, /* last: only when no hardware encoder can be created */
 #endif
 };
 
 struct tr_encoder {
     const tr_encoder_ops_t *ops;
     void                   *impl;
+    uint32_t                width;
+    uint32_t                height;
 };
 
 tr_encoder_t *tr_encoder_create(const tr_encoder_cfg_t *cfg,
@@ -85,6 +116,11 @@ tr_encoder_t *tr_encoder_create(const tr_encoder_cfg_t *cfg,
             }
             enc->ops  = k_backends[i];
             enc->impl = impl;
+            enc->width  = cfg->width;
+            enc->height = cfg->height;
+            if (enc->ops->output_size) {
+                enc->ops->output_size(impl, &enc->width, &enc->height);
+            }
             return enc;
         }
     }
@@ -110,6 +146,20 @@ const char *tr_encoder_backend_name(const tr_encoder_t *enc) {
         return "none";
     }
     return enc->ops->backend_name(enc->impl);
+}
+
+bool tr_encoder_is_software(const tr_encoder_t *enc) {
+#ifdef TAILREMOTE_HAS_X264
+    return enc && enc->ops == &k_x264_ops;
+#else
+    (void)enc;
+    return false;
+#endif
+}
+
+void tr_encoder_output_size(const tr_encoder_t *enc, uint32_t *width, uint32_t *height) {
+    *width  = enc ? enc->width : 0;
+    *height = enc ? enc->height : 0;
 }
 
 bool tr_encoder_supports_hevc(void) {
@@ -139,6 +189,27 @@ void tr_encoder_probe(tr_encoder_probe_t *out) {
         return;
     }
 #endif
+#ifdef TAILREMOTE_HAS_X264
+    if (tr_x264_probe(&out->h264, &out->hevc, out->vendor, sizeof(out->vendor))) {
+        out->backend = "x264";
+        return;
+    }
+#endif
+}
+
+/* Probing NVENC builds a CUDA context and opens an encode session, so do it once per process. */
+static pthread_once_t g_probe_once = PTHREAD_ONCE_INIT;
+static bool g_software_only;
+
+static void probe_once(void) {
+    tr_encoder_probe_t probe;
+    tr_encoder_probe(&probe);
+    g_software_only = strcmp(probe.backend, "x264") == 0;
+}
+
+bool tr_encoder_is_software_only(void) {
+    pthread_once(&g_probe_once, probe_once);
+    return g_software_only;
 }
 
 void tr_encoder_destroy(tr_encoder_t *enc) {

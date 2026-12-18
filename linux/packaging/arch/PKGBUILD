@@ -5,8 +5,8 @@ pkgdesc="Pure-C11 remote desktop host for Hyprland, Omarchy & Wayland over Tails
 arch=('x86_64' 'aarch64')
 url="https://github.com/LewisOrton/tailremote"
 license=('AGPL-3.0-only')
-depends=('wayland' 'libpipewire' 'wl-clipboard' 'curl' 'openssl')
-makedepends=('cmake' 'ninja' 'gcc' 'pkgconf' 'wayland-protocols' 'python' 'nodejs')
+depends=('wayland' 'libpipewire' 'wl-clipboard' 'curl' 'openssl' 'zlib')
+makedepends=('cmake' 'ninja' 'gcc' 'pkgconf' 'wayland-protocols' 'python' 'nodejs' 'x264')
 optdepends=(
     'hyprland: Wayland desktop capture and input integration'
     'libnotify: desktop notifications via notify-send'
@@ -35,6 +35,13 @@ check() {
 
 package() {
     local root="${TAILREMOTE_SRC_DIR:-${startdir}/../../..}"
+    # The host dlopen()s the exact libx264 ABI it was built against; depend on that one so
+    # an x264 soname bump makes pacman ask for a rebuild instead of breaking CPU encoding.
+    local x264_abi
+    x264_abi="$(grep -aoE 'libx264\.so\.[0-9]+' "${srcdir}/build/tailremote" | head -n1)"
+    if [[ -n "${x264_abi}" ]]; then
+        depends+=("libx264.so=${x264_abi##*.}")
+    fi
     install -Dm755 "${srcdir}/build/tailremote" "${pkgdir}/usr/bin/tailremote"
     strip --strip-all -R .comment -R .note.gnu.gold-version -R .note.ABI-tag \
         "${pkgdir}/usr/bin/tailremote"

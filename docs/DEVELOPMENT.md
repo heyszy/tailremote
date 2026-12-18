@@ -26,7 +26,7 @@ Requires CMake 3.24+ and Visual Studio 2022 Build Tools. See [windows/README.md]
 ```
 
 ### Omarchy / Arch Linux
-Requires CMake, Ninja, GCC, `wayland`, `wayland-protocols`, `libpipewire`, `wl-clipboard`, and `curl`:
+Requires CMake, Ninja, GCC, `wayland`, `wayland-protocols`, `libpipewire`, `wl-clipboard`, `curl`, and `zlib`. Install `x264` as well to build the CPU H.264 encoder; without it the host only supports NVENC and VA-API:
 
 ```sh
 ./tailrtc/scripts/build_mbedtls_min.sh

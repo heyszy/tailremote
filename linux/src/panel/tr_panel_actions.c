@@ -234,8 +234,8 @@ static void action_ai_fix(tr_wl_panel_t *p) {
     snprintf(prompt, sizeof(prompt),
              "Help me troubleshoot TailRemote on %s (host: %s). "
              "Status: Tailscale=%s; tailremote host=%s%s%s. "
-             "Please help get Tailscale (tailscale up / serve), hardware video encoding "
-             "(NVENC / VA-API), and Hyprland screen capture working cleanly.",
+             "Please help get Tailscale (tailscale up / serve), video encoding "
+             "(NVENC / VA-API, or x264 on the CPU), and Hyprland screen capture working cleanly.",
              platform_label,
              p->state.hostname[0] ? p->state.hostname : "linux-host",
              ts_status,

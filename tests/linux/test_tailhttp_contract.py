@@ -2,6 +2,7 @@
 """Raw TCP contract, security, and chaos stress suite for Linux tailhttp."""
 
 import concurrent.futures
+import gzip
 import hashlib
 import json
 import os
@@ -590,6 +591,59 @@ class TailHTTPContractTest(unittest.TestCase):
                     st, _, _ = w.read_response()
                     self.assertEqual(st, 400)
         self.assertFalse((self.uploads / 'nulchunk.bin').exists())
+
+    def test_10_static_compression_and_revalidation(self):
+        text = b'export const value = 1; // repeated\n' * 400
+        (self.web / 'big.js').write_bytes(text)
+        (self.web / 'photo.png').write_bytes(b'\x89PNG' + b'\0' * 4096)
+        large = b'x' * (1024 * 1024 + 1)
+        (self.web / 'large.js').write_bytes(large)
+        (self.web / 'empty.js').write_bytes(b'')
+
+        st, hdrs, body = self.request('/big.js')
+        self.assertEqual((st, body), (200, text))
+        self.assertNotIn('content-encoding', hdrs)
+        self.assertEqual(hdrs['vary'], 'Accept-Encoding')
+        self.assertEqual(hdrs['cache-control'], 'no-cache')
+        etag = hdrs['etag']
+
+        for accept in ('gzip', 'gzip, deflate, br', 'br;q=1.0, GZIP;q=0.5'):
+            with self.subTest(accept=accept):
+                st, hdrs, body = self.request('/big.js', headers={'Accept-Encoding': accept})
+                self.assertEqual((st, hdrs['content-encoding'], hdrs['etag']), (200, 'gzip', etag))
+                self.assertLess(len(body), len(text) // 10)
+                self.assertEqual(gzip.decompress(body), text)
+        for accept in ('br', 'gzip;q=0', 'gzip; q=0.0, br', 'x-gzip2', ''):
+            with self.subTest(accept=accept):
+                st, hdrs, body = self.request('/big.js', headers={'Accept-Encoding': accept})
+                self.assertEqual((st, body), (200, text))
+                self.assertNotIn('content-encoding', hdrs)
+
+        gz = {'Accept-Encoding': 'gzip'}
+        st, hdrs, _ = self.request('/photo.png', headers=gz)
+        self.assertEqual(st, 200)
+        self.assertNotIn('content-encoding', hdrs)
+        self.assertIn('etag', hdrs)
+        st, hdrs, body = self.request('/large.js', headers=gz)
+        self.assertEqual((st, body), (200, large))
+        self.assertEqual(self.request('/empty.js', headers=gz)[::2], (200, b''))
+
+        # A 304 carries no body, so the connection has to stay usable for the next request.
+        with RawWire(self.port) as w:
+            for seen in (etag, f'"other", {etag}', '*'):
+                w.send(self.build_head('/big.js', headers={'If-None-Match': seen, **gz}))
+                st, hdrs, _ = w.read_response()
+                self.assertEqual((st, hdrs['etag']), (304, etag))
+            w.send(self.build_head('/big.js', headers={'If-None-Match': 'W/"0"'}))
+            self.assertEqual(w.read_response()[0], 200)
+
+        # Same size and timestamp, different content: the tag must still change.
+        before = os.stat(self.web / 'big.js')
+        (self.web / 'big.js').write_bytes(text.replace(b'1', b'2'))
+        os.utime(self.web / 'big.js', ns=(before.st_atime_ns, before.st_mtime_ns))
+        st, hdrs, _ = self.request('/big.js', headers={'If-None-Match': etag})
+        self.assertEqual(st, 200)
+        self.assertNotEqual(hdrs['etag'], etag)
 
     def test_09_fd_and_rss_leak_check_240_mixed_and_chaos(self):
         self.assertEqual(self.request('/api/ping')[0], 200)
