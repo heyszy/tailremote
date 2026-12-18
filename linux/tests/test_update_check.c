@@ -354,6 +354,45 @@ static void test_panel_footer_update_layout(void) {
     CHECK(tr_panel_hit_test(&l_idle, &idle_st, 0.0, hx, hy).kind == TR_HIT_FOOTER_VERSION);
 }
 
+static void test_fetch_needs_opt_in(void) {
+    /* Without TAILREMOTE_UPDATE_URL there is nothing to check: curl must not run. */
+    char dir[] = "/tmp/tr_update_optin_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char curl[256], marker[256];
+    snprintf(curl, sizeof(curl), "%s/curl", dir);
+    snprintf(marker, sizeof(marker), "%s/ran", dir);
+    FILE *f = fopen(curl, "w");
+    CHECK(f != NULL);
+    fprintf(f, "#!/bin/sh\n: > '%s'\nexit 1\n", marker);
+    fclose(f);
+    CHECK(chmod(curl, 0755) == 0);
+
+    const char *old_path = getenv("PATH");
+    char *saved_path = old_path ? strdup(old_path) : NULL;
+    CHECK(setenv("PATH", dir, 1) == 0);
+    unsetenv("TAILREMOTE_UPDATE_URL");
+
+    tr_update_info_t info;
+    CHECK(!tr_update_fetch("2.1.0", NULL, &info));
+    CHECK(access(marker, F_OK) != 0);
+
+    /* The fake curl is reachable, so an explicit URL does run it. */
+    CHECK(setenv("TAILREMOTE_UPDATE_URL", "https://example.invalid/latest.json", 1) == 0);
+    CHECK(!tr_update_fetch("2.1.0", NULL, &info));
+    CHECK(access(marker, F_OK) == 0);
+    unsetenv("TAILREMOTE_UPDATE_URL");
+
+    if (saved_path) {
+        CHECK(setenv("PATH", saved_path, 1) == 0);
+        free(saved_path);
+    } else {
+        unsetenv("PATH");
+    }
+    unlink(marker);
+    unlink(curl);
+    rmdir(dir);
+}
+
 int main(void) {
     test_semver_comparisons();
     test_manifest_parsing();
@@ -361,6 +400,7 @@ int main(void) {
     test_terminal_argv_builder();
     test_terminal_launch_fallthrough();
     test_fetch_cancellation();
+    test_fetch_needs_opt_in();
     test_panel_footer_update_layout();
     printf("[test_update_check] PASS (%d checks)\n", g_checks);
     return 0;

@@ -1,3 +1,7 @@
+> **这是 [TailRemote](https://github.com/LewisOrton/tailremote) 的个人 fork，不是官方版本。** 和官方版的区别、安装与更新方法见 [FORK.md](FORK.md)。下文的下载链接都指向官方版，不包含这里的改动。
+>
+> **This is a personal fork of TailRemote, not an official release.** See [FORK.md](FORK.md) (in Chinese) for what changed and how to install it. The download links below point to the official builds, which do not include these changes.
+
 <div align="center">
 
 <br />

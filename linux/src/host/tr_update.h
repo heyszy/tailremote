@@ -8,8 +8,6 @@
 extern "C" {
 #endif
 
-#define TR_UPDATE_DEFAULT_URL "https://updates.tailremote.com/latest.json"
-
 typedef struct {
     bool available;
     char current[64];
@@ -45,7 +43,10 @@ bool tr_update_build_terminal_argv(const char *term, const char *cmd, const char
 /* Launch a native terminal running the upgrade command. Returns false if no terminal is available. */
 bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url);
 
-/* Fetch and parse the update manifest (respecting TAILREMOTE_UPDATE_URL and optional stop_flag). */
+/*
+ * Fetch and parse the update manifest at TAILREMOTE_UPDATE_URL (optional stop_flag).
+ * Returns false without fetching anything when TAILREMOTE_UPDATE_URL is unset.
+ */
 bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
                      tr_update_info_t *out);
 

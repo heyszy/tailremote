@@ -382,10 +382,10 @@ bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
     if (!out || !current_version || !current_version[0]) return false;
     if (stop_flag && atomic_load(stop_flag)) return false;
 
+    /* This fork has no default manifest: the official one offers the upstream
+     * package, and installing it would drop this fork's changes. */
     const char *url = getenv("TAILREMOTE_UPDATE_URL");
-    if (!url || !url[0]) {
-        url = TR_UPDATE_DEFAULT_URL;
-    }
+    if (!url || !url[0]) return false;
     if (!tr_update_is_safe_url(url)) return false;
 
     char ua[96];
