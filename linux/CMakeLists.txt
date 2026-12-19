@@ -114,6 +114,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host_offer.c
   src/host/tr_host_sessions.c
   src/host/tr_host_transfer.c
+  src/host/tr_clipboard_watch.c
   src/host/tr_update.c
   src/capture/tr_capture_hypr.c
   src/capture/tr_capture_displays.c
@@ -291,6 +292,22 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_update_check PRIVATE pthread m)
   add_test(NAME test_update_check COMMAND test_update_check)
+
+  add_executable(test_clipboard_watch
+    tests/test_clipboard_watch.c
+    src/host/tr_clipboard_watch.c
+    src/tr_clipboard_wayland.c
+    src/tr_json.c
+    src/tr_proc.c
+  )
+  target_include_directories(test_clipboard_watch PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_clipboard_watch PRIVATE _GNU_SOURCE)
+  target_compile_options(test_clipboard_watch PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(test_clipboard_watch PRIVATE pthread)
+  add_test(NAME test_clipboard_watch COMMAND test_clipboard_watch)
 
   add_executable(test_panel_browser
     tests/test_panel_browser.c

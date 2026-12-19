@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,6 +21,8 @@ enum {
     TR_CLIP_MAX_BYTES    = 16 * 1024 * 1024, /* 16 MiB cap */
     TR_CLIP_TYPES_CAP    = 8192,
 };
+
+static atomic_int_fast64_t g_last_write_ms;
 
 static int64_t monotonic_ms(void) {
     struct timespec ts;
@@ -211,6 +214,8 @@ int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len) {
     set_cloexec(pipefd[0]);
     set_cloexec(pipefd[1]);
 
+    /* Stamp before and after: the new selection can be announced before wl-copy exits. */
+    atomic_store(&g_last_write_ms, monotonic_ms());
     pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
@@ -307,5 +312,10 @@ int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len) {
     int exit_code = -1;
     int64_t rem = deadline - monotonic_ms();
     reap_child_with_timeout(pid, rem > 100 ? (int)rem : 100, &exit_code);
+    if (exit_code == 0) atomic_store(&g_last_write_ms, monotonic_ms());
     return (exit_code == 0) ? 0 : -1;
+}
+
+int64_t tr_clipboard_last_write_ms(void) {
+    return atomic_load(&g_last_write_ms);
 }
