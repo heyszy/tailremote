@@ -19,7 +19,7 @@ export ESBUILD_PATH="$PWD/.build/tools/esbuild/node_modules/@esbuild/linux-x64/b
 export ESBUILD_VERSION=0.28.2 TAILREMOTE_SRC_DIR="$PWD"
 
 mkdir -p .build/package && cp linux/packaging/arch/* .build/package/ && cd .build/package
-sed -i 's/^pkgver=.*/pkgver=2.2.0/' PKGBUILD
+sed -i 's/^pkgver=.*/pkgver=2.3.0/' PKGBUILD
 makepkg -si
 systemctl --user enable --now tailremote-host.service
 ```
