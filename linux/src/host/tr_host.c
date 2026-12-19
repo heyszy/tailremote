@@ -441,6 +441,31 @@ static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
     return now + 6ULL * 3600ULL * 1000ULL;
 }
 
+static bool clipboard_watch_wanted(void *ud) {
+    tr_host_t *host = (tr_host_t *)ud;
+    bool any = false;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS && !any; ++i) {
+        tr_session_t *s = host->sessions[i];
+        any = s && s->rtc && atomic_load(&s->connected);
+    }
+    pthread_mutex_unlock(&host->mu);
+    return any;
+}
+
+/* Tell every viewer the host clipboard changed, as the macOS and Windows hosts do. */
+static void clipboard_watch_emit(void *ud, const char *json, size_t len) {
+    tr_host_t *host = (tr_host_t *)ud;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (s && s->rtc && atomic_load(&s->connected)) {
+            (void)tailrtc_send_datachannel(s->rtc, json, len);
+        }
+    }
+    pthread_mutex_unlock(&host->mu);
+}
+
 static void *reaper_thread_main(void *arg) {
     tr_host_t *host = (tr_host_t *)arg;
     uint64_t start_ms = tr_host_now_ms();
@@ -621,6 +646,8 @@ int tr_host_start(tr_host_t *host) {
     if (pthread_create(&host->reaper_thread, NULL, reaper_thread_main, host) == 0) {
         host->reaper_started = true;
     }
+    host->clipboard_watch = tr_clipboard_watch_start(clipboard_watch_wanted,
+                                                     clipboard_watch_emit, host);
 
     char note[384];
     snprintf(note, sizeof(note), "Listening at %s", host->url);
@@ -631,6 +658,8 @@ int tr_host_start(tr_host_t *host) {
 void tr_host_stop(tr_host_t *host) {
     if (!host) return;
     atomic_store(&host->update_stop, true);
+    tr_clipboard_watch_stop(host->clipboard_watch);
+    host->clipboard_watch = NULL;
     pthread_mutex_lock(&host->mu);
     host->stopping = true;
     pthread_mutex_unlock(&host->mu);
