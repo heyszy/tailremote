@@ -533,6 +533,13 @@ function startViewer() {
   $('switchDirection').onclick = () => session.connect(true);
   $('keepDirection').onclick = () => overlay.showConnection(t('conn.kept'), true);
   $('reconnect').onclick = load;
+  $('disconnectButton').onclick = () => {
+    beginSelection();
+    panels?.closePanel();
+    session.stopSession();
+    session.setSuppressAutoReconnect(true);
+    overlay.showConnection(t('conn.disconnected'), true);
+  };
   $('dataSaverButton').onclick = () => {
     if (overlay.hostUpdating || !display || !prefs) return;
     session.resetStartupRecovery();

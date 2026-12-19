@@ -380,3 +380,39 @@ test('all 8 external locale JSON packs load and apply cleanly', async () => {
     },
   );
 });
+
+test('fork-only strings are translated even though the official packs lack them', async () => {
+  await withEnv(
+    {
+      languages: ['zh-CN'],
+      fetchImpl: async () => ({ ok: true, json: async () => ({ 'conn.connect': '连接' }) }),
+    },
+    async ({ mod }) => {
+      assert.equal(await mod.initLanguage(), true);
+      assert.equal(mod.t('conn.connect'), '连接');
+      assert.equal(mod.t('toolbar.disconnect'), '断开连接');
+      assert.equal(mod.t('conn.disconnected'), '已断开连接。');
+      for (const lang of mod.SUPPORTED_LOCALES) {
+        assert.equal(await mod.setLocale(lang), true);
+        assert.ok(mod.t('toolbar.disconnect').length > 0);
+        if (lang !== 'en') assert.notEqual(mod.t('toolbar.disconnect'), 'Disconnect', lang);
+      }
+      assert.equal(await mod.setLocale('en'), true);
+      assert.equal(mod.t('toolbar.disconnect'), 'Disconnect');
+    },
+  );
+});
+
+test('an official pack that adds a fork-only key takes precedence', async () => {
+  await withEnv(
+    {
+      languages: ['ja-JP'],
+      fetchImpl: async () => ({ ok: true, json: async () => ({ 'toolbar.disconnect': '接続を切る' }) }),
+    },
+    async ({ mod }) => {
+      assert.equal(await mod.initLanguage(), true);
+      assert.equal(mod.t('toolbar.disconnect'), '接続を切る');
+      assert.equal(mod.t('conn.disconnected'), '切断しました。');
+    },
+  );
+});

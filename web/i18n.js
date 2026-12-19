@@ -66,6 +66,7 @@ const EN_DICT = {
   "conn.noWebRTC": "This browser does not support WebRTC.",
   "conn.directionSwitched": "Control switched to the other desktop.",
   "conn.lost": "Connection lost.",
+  "conn.disconnected": "Disconnected.",
   "conn.sessionLocked": "Windows is locked. Unlock it on the host or enable Remote Unlock.",
   "conn.reverseControl": "{name} is controlling this device. Switching will disconnect its remote desktop sessions with this device.",
   "conn.kept": "Existing connection kept.",
@@ -86,6 +87,7 @@ const EN_DICT = {
   "toolbar.fullscreen": "Full screen",
   "toolbar.exitFullscreen": "Exit full screen",
   "toolbar.fullscreenAria": "Toggle full screen",
+  "toolbar.disconnect": "Disconnect",
   "toolbar.showControls": "Show controls",
   "toolbar.remoteInput": "Remote text input",
   "panel.displays": "Displays",
@@ -315,9 +317,22 @@ if (currentLang !== 'en') {
   if (cached) packs[currentLang] = cached;
 }
 
+/* Strings added by this fork. The official CDN packs do not carry them, so translate them here. */
+const FORK_DICT = {
+  'zh-Hans': { 'toolbar.disconnect': '断开连接', 'conn.disconnected': '已断开连接。' },
+  'zh-Hant': { 'toolbar.disconnect': '中斷連線', 'conn.disconnected': '已中斷連線。' },
+  ja: { 'toolbar.disconnect': '切断', 'conn.disconnected': '切断しました。' },
+  ko: { 'toolbar.disconnect': '연결 끊기', 'conn.disconnected': '연결이 끊어졌습니다.' },
+  de: { 'toolbar.disconnect': 'Trennen', 'conn.disconnected': 'Verbindung getrennt.' },
+  fr: { 'toolbar.disconnect': 'Se déconnecter', 'conn.disconnected': 'Déconnecté.' },
+  es: { 'toolbar.disconnect': 'Desconectar', 'conn.disconnected': 'Desconectado.' },
+  pt: { 'toolbar.disconnect': 'Desconectar', 'conn.disconnected': 'Desconectado.' },
+};
+
 export function t(key, vars) {
   const table = packs[currentLang];
-  let text = (table && table[key]) ?? (Object.prototype.hasOwnProperty.call(EN_DICT, key) ? EN_DICT[key] : key);
+  let text = (table && table[key]) ?? FORK_DICT[currentLang]?.[key] ??
+    (Object.prototype.hasOwnProperty.call(EN_DICT, key) ? EN_DICT[key] : key);
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       text = text.replaceAll('{' + k + '}', String(v));

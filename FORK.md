@@ -2,13 +2,21 @@
 
 [LewisOrton/tailremote](https://github.com/LewisOrton/tailremote) 的个人 fork，非官方版本。许可证 AGPL-3.0-only。
 
-## 改动（仅 Linux）
+## 改动
+
+Linux 主机：
 
 - 无 GPU 编码器时使用 libx264 软件编码（`linux/src/encoder/tr_encoder_x264.c`），上限 30 fps / Level 3.1
-- Web 首屏：内联加载画面与失败重试、esbuild 合并 JS、gzip、ETag
 - 主机剪贴板变化时通知浏览器（`linux/src/host/tr_clipboard_watch.c`，基于 `wl-paste --watch`），远程复制的文字可写入本地剪贴板
+- 静态文件 gzip、ETag
 - systemd 服务改为 `WantedBy=graphical-session.target`（适配 UWSM）
 - 默认不检查更新；设置 `TAILREMOTE_UPDATE_URL` 才会检查
+
+网页端（所有平台的主机共用）：
+
+- 工具栏“断开连接”按钮：结束会话且不自动重连，可点“重新连接”恢复
+- 首屏内联加载画面与失败重试，esbuild 合并 JS
+- 新增文字的翻译在 `web/i18n.js` 的 `FORK_DICT` 中（官方 CDN 翻译包没有这些键）
 
 ## 构建安装
 
