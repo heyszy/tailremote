@@ -90,6 +90,7 @@ struct HTTPRequest: Sendable {
     let query: [String: String]
     let headers: [String: String]
     let clientIP: String
+    let clientPort: UInt16
     let contentLength: Int?
     fileprivate let connection: TailHTTPConnection
 
@@ -426,13 +427,21 @@ final class TailHTTPConnection: @unchecked Sendable {
         var query: [String: String] = [:]
         for item in components?.queryItems ?? [] { query[item.name] = item.value ?? "" }
         let ip: String
-        if case .hostPort(let host, _) = connection.endpoint { ip = "\(host)" } else { ip = "unknown" }
+        let clientPort: UInt16
+        if case .hostPort(let host, let port) = connection.endpoint {
+            ip = "\(host)"
+            clientPort = port.rawValue
+        } else {
+            ip = "unknown"
+            clientPort = 0
+        }
         return HTTPRequest(
             method: method,
             path: components?.path ?? target,
             query: query,
             headers: headers,
             clientIP: ip,
+            clientPort: clientPort,
             contentLength: chunked ? nil : remaining,
             connection: self
         )

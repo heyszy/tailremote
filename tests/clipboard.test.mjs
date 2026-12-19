@@ -448,3 +448,86 @@ test('non-secure HTTP viewer->host paste shows rate-limited Paste toast and uplo
     clock.restore();
   }
 });
+
+test('hung clipboard POST times out, does not commit stale state, and unblocks next paste', async () => {
+  const clock = createFakeClock();
+  try {
+    let hangFirst = true;
+    const h = createClipboardHarness();
+    h.setFetchHandler((_url, _init) => {
+      if (hangFirst) {
+        hangFirst = false;
+        return new Promise(() => {});
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true }),
+      });
+    });
+    const toast = h.els.get('transferToast');
+
+    const p1 = h.transfer.syncClipboardBeforePaste({ kind: 'text', text: 'first-hung' });
+    await flushMicrotasks(10);
+    await clock.advance(5100);
+    assert.equal(await p1, false);
+    assert.equal(toast.hidden, false);
+
+    // Subsequent paste succeeds via unblocked clipboardPostChain (same text must not be suppressed as already synced)
+    const p2 = h.transfer.syncClipboardBeforePaste({ kind: 'text', text: 'first-hung' });
+    await flushMicrotasks(10);
+    assert.equal(await p2, true);
+    assert.equal(h.fetchCalls.length, 2);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('multi-file clipboard-file toast triggers all downloads and ignores stale session clicks', async () => {
+  const clock = createFakeClock();
+  try {
+    const h = createClipboardHarness();
+    const actionBtn = h.els.get('transferToastAction');
+    const clicked = [];
+    const origCreate = globalThis.document.createElement;
+    globalThis.document.createElement = (tag) => {
+      const el = origCreate(tag);
+      if (tag === 'a') {
+        el.click = () => clicked.push({ href: el.href, download: el.download });
+      }
+      return el;
+    };
+
+    await h.transfer.handleRemoteMessage({
+      type: 'clipboard-file',
+      name: 'a.pdf',
+      size: 1024,
+      token: 'tok-1',
+      files: [
+        { name: 'a.pdf', size: 1024, token: 'tok-1' },
+        { name: 'b.txt', size: 2048, token: 'tok-2' },
+      ],
+    });
+    assert.equal(actionBtn.hidden, false);
+    actionBtn.onclick();
+    assert.deepEqual(clicked, [
+      { href: '/api/files/download?token=tok-1', download: 'a.pdf' },
+      { href: '/api/files/download?token=tok-2', download: 'b.txt' },
+    ]);
+
+    // Stale click after session switch is ignored
+    clicked.length = 0;
+    await h.transfer.handleRemoteMessage({
+      type: 'clipboard-file',
+      name: 'c.png',
+      size: 512,
+      token: 'tok-3',
+    });
+    const staleClick = actionBtn.onclick;
+    h.setSession({ id: 'sess-2' });
+    staleClick();
+    assert.equal(clicked.length, 0);
+  } finally {
+    clock.restore();
+  }
+});

@@ -57,6 +57,105 @@ static void sanitize_h265_fmtp(const char *src, char *dst, size_t dst_cap)
     }
 }
 
+static void format_opus_fmtp(const char *src, char *dst, size_t dst_cap)
+{
+    static const char kDefault[] = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1";
+    if (dst_cap == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (!src || src[0] == '\0') {
+        copy_str(dst, dst_cap, kDefault, sizeof(kDefault) - 1);
+        return;
+    }
+
+    size_t pos = 0;
+    int has_stereo = 0;
+    int has_sprop_stereo = 0;
+    const char *p = src;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ';') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *semi = strchr(p, ';');
+        size_t tok_len = semi ? (size_t)(semi - p) : strlen(p);
+        while (tok_len > 0 && (p[tok_len - 1] == ' ' || p[tok_len - 1] == '\t')) {
+            tok_len--;
+        }
+        if (tok_len > 0) {
+            const char *emit = p;
+            size_t emit_len = tok_len;
+            int skip = 0;
+            if (tok_len >= 13 && strncasecmp(p, "sprop-stereo=", 13) == 0) {
+                if (has_sprop_stereo) {
+                    skip = 1;
+                } else {
+                    has_sprop_stereo = 1;
+                    emit = "sprop-stereo=1";
+                    emit_len = 14;
+                }
+            } else if (tok_len >= 7 && strncasecmp(p, "stereo=", 7) == 0) {
+                if (has_stereo) {
+                    skip = 1;
+                } else {
+                    has_stereo = 1;
+                }
+            }
+            if (!skip) {
+                if (pos > 0 && pos + 1 < dst_cap) {
+                    dst[pos++] = ';';
+                }
+                size_t avail = (dst_cap - 1 > pos) ? (dst_cap - 1 - pos) : 0;
+                size_t copy_n = emit_len < avail ? emit_len : avail;
+                memcpy(dst + pos, emit, copy_n);
+                pos += copy_n;
+                dst[pos] = '\0';
+            }
+        }
+        if (!semi) {
+            break;
+        }
+        p = semi + 1;
+    }
+
+    if (pos == 0) {
+        copy_str(dst, dst_cap, kDefault, sizeof(kDefault) - 1);
+        return;
+    }
+    if (!has_stereo) {
+        const char *add = ";stereo=1";
+        size_t add_len = 9;
+        size_t avail = (dst_cap - 1 > pos) ? (dst_cap - 1 - pos) : 0;
+        size_t copy_n = add_len < avail ? add_len : avail;
+        memcpy(dst + pos, add, copy_n);
+        pos += copy_n;
+        dst[pos] = '\0';
+    }
+    if (!has_sprop_stereo) {
+        const char *add = ";sprop-stereo=1";
+        size_t add_len = 15;
+        size_t avail = (dst_cap - 1 > pos) ? (dst_cap - 1 - pos) : 0;
+        size_t copy_n = add_len < avail ? add_len : avail;
+        memcpy(dst + pos, add, copy_n);
+        pos += copy_n;
+        dst[pos] = '\0';
+    }
+}
+
+int tailrtc_sdp_audio_send_enabled(const tailrtc_sdp_offer_t *offer)
+{
+    if (!offer || !offer->has_audio || offer->audio_pt == 0 ||
+        offer->audio_mline_idx < 0 ||
+        (size_t)offer->audio_mline_idx >= offer->msection_count) {
+        return 0;
+    }
+    tailrtc_sdp_dir_t adir = offer->msections[offer->audio_mline_idx].direction;
+    return (adir == TAILRTC_DIR_RECVONLY || adir == TAILRTC_DIR_SENDRECV) ? 1 : 0;
+}
+
 static int append_fmt(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
 {
     va_list ap;
@@ -93,9 +192,8 @@ int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
             audio_is_inactive_offer = 1;
         }
     }
-    int accept_audio = (params->accept_audio && offer->has_audio && offer->audio_pt > 0 &&
-                        params->audio_ssrc != 0 && !audio_is_inactive_offer &&
-                        offer->audio_mline_idx >= 0);
+    int accept_audio = (params->accept_audio && params->audio_ssrc != 0 &&
+                        tailrtc_sdp_audio_send_enabled(offer));
     int accept_app = (params->accept_application && offer->has_application &&
                       offer->app_mline_idx >= 0);
     uint8_t vpt = offer->video_pt ? offer->video_pt : offer->h264_pt;
@@ -323,7 +421,8 @@ int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                 return -1;
             }
         } else if ((int)i == offer->audio_mline_idx && accept_audio) {
-            const char *afmtp = offer->audio_fmtp[0] ? offer->audio_fmtp : "minptime=10;useinbandfec=1";
+            char afmtp[sizeof(offer->audio_fmtp) + 48];
+            format_opus_fmtp(offer->audio_fmtp, afmtp, sizeof(afmtp));
             if (append_fmt(out_buf, out_cap, &pos,
                            "m=audio %u UDP/TLS/RTP/SAVPF %u\r\n"
                            "c=IN %s %s\r\n"

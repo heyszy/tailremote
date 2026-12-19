@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__) && !defined(RENAME_NOREPLACE)
@@ -23,33 +26,51 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
-static bool random_hex(char *out, size_t bytes_count) {
-    uint8_t raw[32];
-    if (bytes_count > sizeof(raw)) bytes_count = sizeof(raw);
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < bytes_count) {
-            ssize_t r = read(fd, raw + got, bytes_count - got);
-            if (r <= 0) break;
+static bool read_csprng_bytes(uint8_t *buf, size_t len) {
+    size_t got = 0;
+#ifdef __linux__
+    while (got < len) {
+        ssize_t r = getrandom(buf + got, len - got, 0);
+        if (r > 0) {
             got += (size_t)r;
+            continue;
         }
-        close(fd);
-        if (got == bytes_count) {
-            static const char hex[] = "0123456789abcdef";
-            for (size_t i = 0; i < bytes_count; ++i) {
-                out[i * 2]     = hex[raw[i] >> 4];
-                out[i * 2 + 1] = hex[raw[i] & 0xF];
-            }
-            out[bytes_count * 2] = '\0';
-            return true;
-        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break;
+        return false;
     }
-    /* Fallback if /dev/urandom unavailable */
-    uint64_t seed = monotonic_ms() ^ (uint64_t)getpid();
+    if (got == len) return true;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (got < len) {
+        ssize_t r = read(fd, buf + got, len - got);
+        if (r > 0) {
+            got += (size_t)r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        close(fd);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+
+static bool random_hex(char *out, size_t bytes_count) {
+    if (!out || bytes_count == 0 || bytes_count > 32) {
+        if (out) out[0] = '\0';
+        return false;
+    }
+    uint8_t raw[32];
+    if (!read_csprng_bytes(raw, bytes_count)) {
+        out[0] = '\0';
+        return false;
+    }
+    static const char hex[] = "0123456789abcdef";
     for (size_t i = 0; i < bytes_count; ++i) {
-        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-        snprintf(out + i * 2, 3, "%02x", (unsigned)((seed >> 32) & 0xFF));
+        out[i * 2]     = hex[raw[i] >> 4];
+        out[i * 2 + 1] = hex[raw[i] & 0xF];
     }
     out[bytes_count * 2] = '\0';
     return true;
@@ -94,6 +115,32 @@ void tr_transfer_resolve_user_dir(const char *env_override, const char *subdir, 
     mkdir(out, 0700);
 }
 
+static size_t bidi_utf8_len(const unsigned char *p) {
+    if (p[0] == 0xD8 && p[1] == 0x9C) return 2;
+    if (p[0] == 0xE2 && p[1] == 0x80 &&
+        (p[2] == 0x8E || p[2] == 0x8F || (p[2] >= 0xAA && p[2] <= 0xAE))) {
+        return 3;
+    }
+    if (p[0] == 0xE2 && p[1] == 0x81 && (p[2] >= 0xA6 && p[2] <= 0xA9)) {
+        return 3;
+    }
+    return 0;
+}
+
+static void strip_bidi_utf8_inplace(char *s) {
+    char *r = s;
+    char *w = s;
+    while (*r) {
+        size_t skip = bidi_utf8_len((const unsigned char *)r);
+        if (skip > 0) {
+            r += skip;
+            continue;
+        }
+        *w++ = *r++;
+    }
+    *w = '\0';
+}
+
 static void sanitize_leaf(const char *raw, char *out, size_t cap) {
     char decoded[512];
     if (!raw || !raw[0] || !tailhttp_percent_decode(raw, decoded, sizeof(decoded))) {
@@ -105,8 +152,13 @@ static void sanitize_leaf(const char *raw, char *out, size_t cap) {
         if (*p == '/' || *p == '\\') base = p + 1;
     }
     size_t len = 0;
-    for (const char *p = base; *p && len + 1 < cap; ++p) {
-        unsigned char c = (unsigned char)*p;
+    for (const char *p = base; *p && len + 1 < cap; ) {
+        size_t skip = bidi_utf8_len((const unsigned char *)p);
+        if (skip > 0) {
+            p += skip;
+            continue;
+        }
+        unsigned char c = (unsigned char)*p++;
         if (c < 0x20 || c == 0x7F || c == '/' || c == '\\') {
             out[len++] = '_';
         } else {
@@ -165,6 +217,7 @@ static bool ensure_safe_subdirs(const char *root_dir, const char *raw_rel_path,
         char *start = p;
         while (*p && *p != '/' && *p != '\\') p++;
         if (*p) *p++ = '\0';
+        strip_bidi_utf8_inplace(start);
         if (strcmp(start, ".") == 0 || strcmp(start, "..") == 0 || start[0] == '\0') {
             return false;
         }

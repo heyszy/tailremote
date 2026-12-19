@@ -25,7 +25,7 @@ on:
           - signpath
         default: external
       publish_cloudflare:
-        description: 'Upload fallback binaries to R2 and deploy latest.json to Cloudflare Pages'
+        description: 'Upload fallback binaries to Cloudflare R2'
         type: boolean
         default: true
       draft:
@@ -433,22 +433,6 @@ jobs:
           name: linux-arch-x86_64
           path: release-artifacts
 
-      - name: Generate latest.json
-        if: needs.meta.outputs.windows_signing == 'signpath'
-        env:
-          RELEASE_NOTES: ${{ inputs.notes }}
-        run: |
-          printf '%s' "$RELEASE_NOTES" > release-notes.txt
-          mkdir -p updates-site
-          node scripts/generate-latest-json.mjs \
-            --version "${{ needs.meta.outputs.version }}" \
-            --tag "${{ needs.meta.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            --artifacts-dir release-artifacts \
-            --notes-file release-notes.txt \
-            --output updates-site/latest.json
-          cat updates-site/latest.json
-
       - name: Prepare unversioned latest aliases and SHA-256 checksums
         run: |
           mkdir -p latest-aliases
@@ -538,24 +522,3 @@ jobs:
             --recursive \
             --cache-control "public, max-age=300" \
             --endpoint-url "$R2_ENDPOINT"
-
-      - name: Check Cloudflare Pages secrets
-        id: cf_cfg
-        if: needs.meta.outputs.publish_cloudflare == 'true' && needs.meta.outputs.windows_signing == 'signpath'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          if [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Deploy latest.json to Cloudflare Pages (if configured)
-        if: steps.cf_cfg.outputs.enabled == 'true' && needs.meta.outputs.windows_signing == 'signpath'
-        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy updates-site --project-name=${{ secrets.CLOUDFLARE_UPDATES_PROJECT || 'tailremote-updates' }} --branch=main

@@ -10,6 +10,7 @@ on:
       - 'scripts/minify_web_assets.py'
       - 'tests/*.test.mjs'
       - 'tests/clipboard-harness.mjs'
+      - 'tests/input-harness.mjs'
       - 'tests/web_smoke.py'
       - 'tests/e2e/smoke/cdp.py'
       - 'tests/e2e/smoke/web_harness.py'
@@ -43,7 +44,7 @@ jobs:
     steps:
       - name: Checkout repository
         if: github.event_name != 'workflow_dispatch'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -99,7 +100,7 @@ jobs:
                 linux=true
                 macos=true
                 ;;
-              tests/*.test.mjs|tests/clipboard-harness.mjs|tests/web_smoke.py|tests/e2e/smoke/*)
+              tests/*.test.mjs|tests/clipboard-harness.mjs|tests/input-harness.mjs|tests/web_smoke.py|tests/e2e/smoke/*)
                 web=true
                 ;;
               tailrtc/*)
@@ -134,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check web minifier
         run: python3 scripts/minify-web.py --check
@@ -152,10 +153,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Cache Mbed TLS (Linux)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: tailrtc/.deps/mbedtls-min
           key: mbedtls-linux-${{ runner.arch }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h') }}
@@ -183,7 +184,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Arch build dependencies
         run: |
@@ -207,9 +208,9 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-linux-asan --parallel --target \
-            test_proc test_tailhttp_guards test_wol test_capture_fit test_input_keymap test_input_xkb test_transfer_pacer test_update_check test_panel_browser test_encoder_x264
+            test_proc test_tailhttp_guards test_wol test_capture_fit test_input_keymap test_input_xkb test_transfer_pacer test_update_check test_panel_browser test_local_auth test_serve_error_log test_tailscale test_tailscale_proxy_peer test_transfer_sanitize test_vaapi_hevc_geom test_vdisp_lifecycle test_encoder_x264 test_clipboard_watch
           ctest --test-dir build-linux-asan --output-on-failure \
-            -R "^(test_proc|test_tailhttp_guards|test_wol|test_capture_fit|test_input_keymap|test_input_xkb|test_transfer_pacer|test_update_check|test_panel_browser|test_encoder_x264)$"
+            -R "^(test_proc|test_tailhttp_guards|test_wol|test_capture_fit|test_input_keymap|test_input_xkb|test_transfer_pacer|test_update_check|test_panel_browser|test_local_auth|test_serve_error_log|test_tailscale|test_tailscale_proxy_peer|test_transfer_sanitize|test_vaapi_hevc_geom|test_vdisp_lifecycle|test_encoder_x264|test_clipboard_watch)$"
 
   macos-tests:
     name: macOS HostHTTPServerTests
@@ -220,10 +221,10 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Cache Mbed TLS (macOS)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: tailrtc/.deps/mbedtls-min
           key: mbedtls-macos-${{ runner.arch }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}

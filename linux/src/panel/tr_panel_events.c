@@ -375,9 +375,13 @@ static void on_keyboard_key(void *data, struct wl_keyboard *kbd, uint32_t serial
     } else if (key == TR_KEY_Q && ctrl_or_super) {
         p->running = false;
     } else if (key == TR_KEY_F5 || (key == TR_KEY_R && ctrl_or_super)) {
-        tr_panel_refresh_live_state(&p->state, p->cfg.host_port, p->cfg.fuzz_steps > 0);
-        tr_panel_start_peer_probe_async(p);
-        tr_panel_relayout(p);
+        if (p->cfg.fuzz_steps > 0) {
+            tr_panel_refresh_live_state(&p->state, p->cfg.host_port, true);
+            tr_panel_relayout(p);
+        } else {
+            tr_panel_start_refresh_async(p);
+            tr_panel_start_peer_probe_async(p);
+        }
         p->last_refresh_ms = tr_panel_monotonic_ms();
         tr_panel_show_toast(p, "Devices refreshed", 1400);
     }

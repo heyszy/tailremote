@@ -397,7 +397,7 @@ int main(void)
     CHECK(strstr(answer, "a=max-message-size:262144\r\n") != NULL);
     CHECK(strstr(answer, "m=audio 40123 UDP/TLS/RTP/SAVPF 111\r\n") != NULL);
     CHECK(strstr(answer, "a=rtpmap:111 opus/48000/2\r\n") != NULL);
-    CHECK(strstr(answer, "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1\r\n") != NULL);
+    CHECK(strstr(answer, "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1\r\n") != NULL);
     CHECK(strstr(answer, "a=ssrc:1431660134 cname:tailrtc\r\n") != NULL);
 
     /* P1-1: a=inactive (and a=sendonly) audio offer -> a=inactive answer (non-zero port) + has_audio == 0 */
@@ -629,6 +629,168 @@ int main(void)
     CHECK(strstr(answer, "a=group:BUNDLE v a\r\n") != NULL);
     CHECK(strstr(answer, "m=audio 40123 UDP/TLS/RTP/SAVPF 111\r\n") != NULL);
     CHECK(strstr(answer, "m=video 40123 UDP/TLS/RTP/SAVPF 104\r\n") != NULL);
+    CHECK(strstr(answer, "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1\r\n") != NULL);
+
+    /* Opus stereo answer formatting & direction helper coverage */
+    {
+        const char *chrome_default_offer =
+            "v=0\r\n"
+            "o=- 784 2 IN IP4 127.0.0.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0 1\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=ice-ufrag:stuf\r\n"
+            "a=ice-pwd:stpassword12345678901234\r\n"
+            "a=fingerprint:sha-256 AA:BB:CC\r\n"
+            "a=setup:actpass\r\n"
+            "a=mid:0\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:104 H264/90000\r\n"
+            "a=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=mid:1\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n"
+            "a=fmtp:111 minptime=10;useinbandfec=1\r\n";
+
+        CHECK(tailrtc_sdp_parse_offer(chrome_default_offer, &offer) == 0);
+        CHECK(tailrtc_sdp_audio_send_enabled(&offer) == 1);
+        ap.offer = &offer;
+        ap.accept_audio = 1;
+        CHECK(tailrtc_sdp_generate_answer(&ap, answer, sizeof(answer)) == 0);
+        CHECK(strstr(answer, "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1\r\n") != NULL);
+
+        /* Explicit stereo=0 preserved while sprop-stereo=0 is rewritten to sprop-stereo=1 */
+        snprintf(offer.audio_fmtp, sizeof(offer.audio_fmtp),
+                 " minptime=10 ; stereo=0 ; sprop-stereo=0 ; useinbandfec=1 ; ");
+        CHECK(tailrtc_sdp_generate_answer(&ap, answer, sizeof(answer)) == 0);
+        CHECK(strstr(answer, "a=fmtp:111 minptime=10;stereo=0;sprop-stereo=1;useinbandfec=1\r\n") != NULL);
+
+        /* Trailing spaces around stereo=1 parsed cleanly */
+        const char *spaced_stereo_offer =
+            "v=0\r\n"
+            "o=- 785 2 IN IP4 127.0.0.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0 1\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=ice-ufrag:spuf\r\n"
+            "a=ice-pwd:sppassword12345678901234\r\n"
+            "a=fingerprint:sha-256 AA:BB:CC\r\n"
+            "a=setup:actpass\r\n"
+            "a=mid:0\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:104 H264/90000\r\n"
+            "a=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=mid:1\r\n"
+            "a=sendrecv\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n"
+            "a=fmtp:111 minptime=10; stereo=1 \t; useinbandfec=1\r\n";
+        CHECK(tailrtc_sdp_parse_offer(spaced_stereo_offer, &offer) == 0);
+        CHECK(offer.audio_stereo == 1);
+        CHECK(tailrtc_sdp_audio_send_enabled(&offer) == 1);
+
+        /* Direction helper enforces recvonly/sendrecv only */
+        offer.msections[offer.audio_mline_idx].direction = TAILRTC_DIR_INACTIVE;
+        CHECK(tailrtc_sdp_audio_send_enabled(&offer) == 0);
+        offer.msections[offer.audio_mline_idx].direction = TAILRTC_DIR_SENDONLY;
+        CHECK(tailrtc_sdp_audio_send_enabled(&offer) == 0);
+        offer.msections[offer.audio_mline_idx].direction = TAILRTC_DIR_RECVONLY;
+        CHECK(tailrtc_sdp_audio_send_enabled(&offer) == 1);
+    }
+
+    /* HEVC Main10 (profile-id=2) negotiation and SDR fallback */
+    {
+        const char *hevc_dual_offer =
+            "v=0\r\n"
+            "o=- 786 2 IN IP4 127.0.0.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 114 115 116 117 104\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=ice-ufrag:hdru\r\n"
+            "a=ice-pwd:hdrpassword1234567890123\r\n"
+            "a=fingerprint:sha-256 AA:BB:CC\r\n"
+            "a=setup:actpass\r\n"
+            "a=mid:0\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:114 H265/90000\r\n"
+            "a=fmtp:114 level-id=120;profile-id=1;tier-flag=0;tx-mode=SRST\r\n"
+            "a=rtpmap:115 rtx/90000\r\n"
+            "a=fmtp:115 apt=114\r\n"
+            "a=rtpmap:116 H265/90000\r\n"
+            "a=fmtp:116 level-id=120;profile-id=2;tier-flag=0;tx-mode=SRST\r\n"
+            "a=rtpmap:117 rtx/90000\r\n"
+            "a=fmtp:117 apt=116\r\n"
+            "a=rtpmap:104 H264/90000\r\n"
+            "a=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n";
+
+        CHECK(tailrtc_sdp_parse_offer_ex(hevc_dual_offer, "H265", &offer) == 0);
+        CHECK(offer.video_codec == TAILRTC_CODEC_H265 && offer.video_pt == 114 && offer.rtx_pt == 115);
+        CHECK(offer.h265_profile_id == 1);
+
+        CHECK(tailrtc_sdp_parse_offer_ex(hevc_dual_offer, "H265-MAIN10", &offer) == 0);
+        CHECK(offer.video_codec == TAILRTC_CODEC_H265 && offer.video_pt == 116 && offer.rtx_pt == 117);
+        CHECK(offer.h265_profile_id == 2);
+        ap.offer = &offer;
+        ap.rtx_ssrc = 0x33334444u;
+        ap.accept_audio = 0;
+        ap.accept_application = 0;
+        CHECK(tailrtc_sdp_generate_answer(&ap, answer, sizeof(answer)) == 0);
+        CHECK(strstr(answer, "a=rtpmap:116 H265/90000\r\n") != NULL);
+        CHECK(strstr(answer, "a=fmtp:116 level-id=120;profile-id=2;tier-flag=0;tx-mode=SRST\r\n") != NULL);
+        CHECK(strstr(answer, "a=fmtp:117 apt=116\r\n") != NULL);
+
+        const char *hevc_sdr_only =
+            "v=0\r\n"
+            "o=- 787 2 IN IP4 127.0.0.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 114 104\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=ice-ufrag:sdru\r\n"
+            "a=ice-pwd:sdrpassword1234567890123\r\n"
+            "a=fingerprint:sha-256 AA:BB:CC\r\n"
+            "a=setup:actpass\r\n"
+            "a=mid:0\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:114 H265/90000\r\n"
+            "a=fmtp:114 level-id=120;profile-id=1;tier-flag=0;tx-mode=SRST\r\n"
+            "a=rtpmap:104 H264/90000\r\n"
+            "a=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n";
+
+        CHECK(tailrtc_sdp_parse_offer_ex(hevc_sdr_only, "H265-MAIN10", &offer) == 0);
+        CHECK(offer.video_codec == TAILRTC_CODEC_H265 && offer.video_pt == 114 && offer.h265_profile_id == 1);
+    }
+
+    CHECK(tailrtc_sdp_parse_offer(
+        "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\ra=ice-ufrag:evil\r\n"
+        "a=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1\r\n", &offer) < 0);
+    CHECK(tailrtc_sdp_parse_offer(
+        "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:u\x01x\r\na=ice-pwd:p\r\n"
+        "a=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1\r\n", &offer) < 0);
+    CHECK(tailrtc_sdp_parse_offer(
+        "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\n"
+        "a=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=99999999999999\r\n", &offer) < 0);
+    CHECK(tailrtc_sdp_parse_offer_ex(
+        "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 114 115\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\n"
+        "a=fingerprint:sha-256 AA\r\na=rtpmap:114 H265/90000\r\na=fmtp:114 profile-id=99999999999999\r\n"
+        "a=rtpmap:115 rtx/90000\r\na=fmtp:115 apt=128\r\n", "H265", &offer) == 0);
+    CHECK(offer.h265_profile_id == 0 && offer.rtx_pt == 0);
 
     printf("test_sdp: PASS\n");
     return 0;

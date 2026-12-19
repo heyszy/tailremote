@@ -191,6 +191,7 @@ final class AppUpdater {
 
                 self.lastAvailableRelease = release
                 self.state = .available(release)
+                if manual && showAlerts { self.presentAvailableUpdate(release) }
                 completion?(nil)
             case .failure(let error):
                 if manual {
@@ -395,6 +396,23 @@ final class AppUpdater {
     }
 
     // MARK: - Alerts
+
+    @inline(never)
+    func presentAvailableUpdate(_ release: UpdateRelease) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = AppLanguage.t("update.availableTitle", ["version": release.version])
+        alert.informativeText = release.notes
+        let updateButton = alert.addButton(withTitle: AppLanguage.t("update.now"))
+        updateButton.keyEquivalent = "\r"
+        let laterButton = alert.addButton(withTitle: AppLanguage.t("update.later"))
+        laterButton.keyEquivalent = "\u{1b}"
+        NonModalAlert.present(alert, tag: "update-available", onResponse: { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self,
+                  case .available(let current) = self.state, current == release else { return }
+            self.install(release: current)
+        })
+    }
 
     @inline(never)
     private func showInfoAlert(title: String, body: String) {

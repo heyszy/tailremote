@@ -262,11 +262,17 @@ void tr_host_handle_status(tr_host_t *host, tailhttp_conn_t *conn,
 
 void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
                                bool is_direct_req, bool inline_status, const char *extra_headers) {
+    static const char kFrameHeaders[] =
+        "X-Frame-Options: DENY\r\n"
+        "Content-Security-Policy: frame-ancestors 'none'\r\n";
+    char hdr_buf[512];
+    const char *base_hdrs = extra_headers ? extra_headers : "Cache-Control: no-store\r\n";
+    snprintf(hdr_buf, sizeof(hdr_buf), "%s%s", base_hdrs, kFrameHeaders);
+
     char idx_path[PATH_MAX];
     snprintf(idx_path, sizeof(idx_path), "%s/index.html", host->web_dir);
     if (!inline_status || strcmp(req->method, "GET") != 0) {
-        if (tailhttp_send_file(conn, idx_path, "text/html; charset=utf-8",
-                              extra_headers ? extra_headers : "Cache-Control: no-store\r\n") != 0) {
+        if (tailhttp_send_file(conn, idx_path, "text/html; charset=utf-8", hdr_buf) != 0) {
             tailhttp_send_error(conn, 404, "Web UI index.html not found", NULL, false);
         }
         return;
@@ -300,8 +306,7 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
 
     char *script_pos = strstr(html, "<script");
     if (!script_pos) {
-        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r,
-                           extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r, hdr_buf);
         free(html);
         return;
     }
@@ -313,8 +318,7 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
     free(status_json);
 
     if (!safe_json) {
-        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r,
-                           extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r, hdr_buf);
         free(html);
         return;
     }
@@ -333,12 +337,10 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
         memcpy(w, suffix, strlen(suffix)); w += strlen(suffix);
         memcpy(w, script_pos, tail_len); w += tail_len;
         *w = '\0';
-        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", out, total,
-                           extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", out, total, hdr_buf);
         free(out);
     } else {
-        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r,
-                           extra_headers ? extra_headers : "Cache-Control: no-store\r\n");
+        tailhttp_send_text(conn, req, 200, "text/html; charset=utf-8", html, (size_t)r, hdr_buf);
     }
     free(safe_json);
     free(html);

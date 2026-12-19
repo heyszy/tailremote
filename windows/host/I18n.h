@@ -73,6 +73,8 @@ enum class Key {
     UpdateDownloading,
     UpdateVerifying,
     UpdateInstalling,
+    UpdateNowBtn,
+    UpdateLaterBtn,
 
     // Virtual Display UI
     VddAddMenu,

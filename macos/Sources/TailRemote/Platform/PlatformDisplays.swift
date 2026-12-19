@@ -55,6 +55,31 @@ final class PlatformDisplays {
     private var monitor: TVVirtualMonitor?
     private var configuringVirtual = false
     private var settings = Settings()
+    var virtualDisplayIDProvider: (() -> CGDirectDisplayID?)?
+    var displayModeProvider: ((CGDirectDisplayID) -> PlatformDisplayMode?)?
+    var applyVirtualHook: ((Int, Int, Bool) async throws -> Void)?
+    var removeVirtualHook: (() -> Void)?
+
+    private var activeVirtualDisplayID: CGDirectDisplayID? {
+        virtualDisplayIDProvider?() ?? monitor?.displayID
+    }
+
+    private func currentMode(for id: CGDirectDisplayID) -> PlatformDisplayMode? {
+        displayModeProvider?(id) ?? CGDisplayCopyDisplayMode(id).map(PlatformDisplayMode.init)
+    }
+
+    private func applyVirtual(_ spec: VirtualSpec) async throws {
+        guard !configuringVirtual else {
+            throw PlatformError("A virtual display change is in progress.", status: 409)
+        }
+        configuringVirtual = true
+        defer { configuringVirtual = false }
+        if let hook = applyVirtualHook {
+            try await hook(spec.width, spec.height, spec.hiDPI)
+        } else {
+            try await apply(spec)
+        }
+    }
 
     init(settingsURL: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -84,21 +109,26 @@ final class PlatformDisplays {
         return (scaledW, scaledH)
     }
 
+    static func validatedVirtualLogicalSize(width: Int, height: Int, hiDPI: Bool) throws -> (width: Int, height: Int) {
+        let limit = hiDPI ? 4096 : 8192
+        guard let normalized = normalizedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI) else {
+            throw PlatformError("Display dimensions must be between 1 and \(limit) pixels per side.", status: 400)
+        }
+        return normalized
+    }
+
     func restoreVirtual() async throws {
         if let saved = try loadSavedVirtualSpec() {
             let normalized = Self.normalizedVirtualLogicalSize(width: saved.width, height: saved.height, hiDPI: saved.hiDPI)
             let spec = normalized.map { VirtualSpec(width: $0.width, height: $0.height, hiDPI: saved.hiDPI) } ?? saved
-            try await apply(spec)
+            try await applyVirtual(spec)
         }
     }
 
     func setVirtual(width: Int, height: Int, hiDPI: Bool) async throws {
-        let limit = hiDPI ? 4096 : 8192
-        guard let normalized = Self.normalizedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI) else {
-            throw PlatformError("Display dimensions must be between 1 and \(limit) pixels per side.")
-        }
+        let normalized = try Self.validatedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI)
         let spec = VirtualSpec(width: normalized.width, height: normalized.height, hiDPI: hiDPI)
-        try await apply(spec)
+        try await applyVirtual(spec)
         var next = settings
         next.virtualDisplay = spec
         next.originalModes?["virtual"] = nil
@@ -113,6 +143,7 @@ final class PlatformDisplays {
         next.originalModes?["virtual"] = nil
         next.appliedModes?["virtual"] = nil
         try save(next)
+        removeVirtualHook?()
         monitor = nil
     }
 
@@ -127,7 +158,6 @@ final class PlatformDisplays {
         guard (1...limit).contains(spec.width), (1...limit).contains(spec.height) else {
             throw PlatformError("Display dimensions must be between 1 and \(limit) pixels per side.")
         }
-        guard !configuringVirtual else { throw PlatformError("A virtual display change is in progress.", status: 409) }
         let desktop = NSScreen.screens.compactMap(\.platformDisplayID).filter { $0 != monitor?.displayID }
         var bounds: [CGDirectDisplayID: CGRect] = [:]
         var savedModes: [CGDirectDisplayID: CGDisplayMode] = [:]
@@ -175,8 +205,6 @@ final class PlatformDisplays {
 
     private func apply(_ spec: VirtualSpec) async throws {
         let prepared = try prepareVirtualApply(spec)
-        configuringVirtual = true
-        defer { configuringVirtual = false }
         let display = prepared.display
         let id = display.displayID
         try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds)
@@ -254,51 +282,57 @@ final class PlatformDisplays {
     }
 
     private func stableID(_ id: CGDirectDisplayID) -> String? {
-        if id == monitor?.displayID { return "virtual" }
+        if id == activeVirtualDisplayID { return "virtual" }
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
         return (CFUUIDCreateString(nil, uuid) as String).lowercased()
     }
 
     func resolve(_ id: String) -> CGDirectDisplayID? {
         if id == "main" { return CGMainDisplayID() }
-        if id == "virtual" { return monitor?.displayID }
+        if id == "virtual" { return activeVirtualDisplayID }
         return NSScreen.screens.compactMap(\.platformDisplayID).first { stableID($0) == id }
     }
 
     func match(_ id: CGDirectDisplayID, width: Int, height: Int, hiDPI: Bool) async throws {
-        guard let key = stableID(id), let current = CGDisplayCopyDisplayMode(id) else {
+        guard let key = stableID(id) else {
             throw PlatformError("This display is unavailable.", status: 404)
         }
         guard width > 0, height > 0 else { throw PlatformError("The display size must be positive.", status: 400) }
-        if id == monitor?.displayID {
+        if id == activeVirtualDisplayID {
+            let normalized = try Self.validatedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI)
+            guard let current = currentMode(for: id) else {
+                throw PlatformError("This display is unavailable.", status: 404)
+            }
             let scale = hiDPI ? 2 : 1
-            if (width, height) == (current.width, current.height),
+            if (normalized.width, normalized.height) == (current.width, current.height),
                current.pixelWidth == current.width * scale && current.pixelHeight == current.height * scale { return }
-            let spec = VirtualSpec(width: width, height: height, hiDPI: hiDPI)
-            try await apply(spec)
-            var next = recordingOriginal(current, for: key)
-            next.virtualDisplay = spec
+            let spec = VirtualSpec(width: normalized.width, height: normalized.height, hiDPI: hiDPI)
+            try await applyVirtual(spec)
+            let next = recordingOriginal(current, applied: currentMode(for: id), for: key)
             try save(next)
             return
         }
 
+        guard let current = CGDisplayCopyDisplayMode(id) else {
+            throw PlatformError("This display is unavailable.", status: 404)
+        }
         guard let target = PlatformDisplayMode.matching(on: id, current: current, width: width, height: height, hiDPI: hiDPI) else {
             throw PlatformError("Unsupported display mode", status: 422)
         }
         if target.ioDisplayModeID == current.ioDisplayModeID { return }
         // The physical change lasts for the login session, including restarts.
-        try save(recordingOriginal(current, applied: target, for: key))
+        try save(recordingOriginal(PlatformDisplayMode(current), applied: PlatformDisplayMode(target), for: key))
         try PlatformDisplayMode.set(target, on: id)
     }
 
-    private func recordingOriginal(_ mode: CGDisplayMode, applied: CGDisplayMode? = nil, for key: String) -> Settings {
+    private func recordingOriginal(_ mode: PlatformDisplayMode, applied: PlatformDisplayMode? = nil, for key: String) -> Settings {
         var next = settings
         var originals = next.originalModes ?? [:]
-        if originals[key] == nil { originals[key] = PlatformDisplayMode(mode) }
+        if originals[key] == nil { originals[key] = mode }
         next.originalModes = originals
         if let applied {
             var appliedMap = next.appliedModes ?? [:]
-            appliedMap[key] = PlatformDisplayMode(applied)
+            appliedMap[key] = applied
             next.appliedModes = appliedMap
         }
         return next
@@ -307,7 +341,7 @@ final class PlatformDisplays {
     func restorePhysicalModes() {
         guard let originals = settings.originalModes, !originals.isEmpty else { return }
         for key in originals.keys where key != "virtual" {
-            guard let id = resolve(key), id != monitor?.displayID,
+            guard let id = resolve(key), id != activeVirtualDisplayID,
                   let current = CGDisplayCopyDisplayMode(id),
                   let original = settings.originalModes?[key] else { continue }
             if let applied = settings.appliedModes?[key], !applied.matches(current) {
@@ -328,8 +362,14 @@ final class PlatformDisplays {
         }
     }
 
+    func restoreMatchedModes() async {
+        restorePhysicalModes()
+        guard let id = activeVirtualDisplayID, settings.originalModes?["virtual"] != nil else { return }
+        try? await restoreMode(id, onlyIfUnchanged: true)
+    }
+
     func restoreMode(_ id: CGDirectDisplayID, onlyIfUnchanged: Bool = false) async throws {
-        guard let key = stableID(id), let current = CGDisplayCopyDisplayMode(id) else {
+        guard let key = stableID(id), let current = currentMode(for: id) else {
             throw PlatformError("This display is unavailable.", status: 404)
         }
         guard let original = settings.originalModes?[key] else { return }
@@ -342,9 +382,9 @@ final class PlatformDisplays {
         }
         var restoredVirtual: VirtualSpec?
         if !original.matches(current) {
-            if id == monitor?.displayID {
+            if id == activeVirtualDisplayID {
                 let spec = VirtualSpec(width: original.width, height: original.height, hiDPI: original.pixelWidth > original.width)
-                try await apply(spec)
+                try await applyVirtual(spec)
                 restoredVirtual = spec
             } else {
                 guard let target = original.restored(from: PlatformDisplayMode.available(on: id)) else {
@@ -361,10 +401,11 @@ final class PlatformDisplays {
     }
 
     func row(_ id: CGDirectDisplayID, name: String? = nil) -> [String: Any]? {
-        guard let key = stableID(id), let mode = CGDisplayCopyDisplayMode(id) else { return nil }
-        let virtual = id == monitor?.displayID
+        guard let key = stableID(id), let mode = currentMode(for: id) else { return nil }
+        let virtual = id == activeVirtualDisplayID
         let name = name ?? NSScreen.screens.first { $0.platformDisplayID == id }?.localizedName
-        let swap = PlatformDisplayMode.swapsAxes(display: id, mode: mode)
+        let cgMode = CGDisplayCopyDisplayMode(id)
+        let swap = cgMode.map { PlatformDisplayMode.swapsAxes(display: id, mode: $0) } ?? false
         var info: [String: Any] = [
             "id": key, "name": name ?? (virtual ? "TailRemote Display" : "Display"),
             "width": swap ? mode.height : mode.width, "height": swap ? mode.width : mode.height,
@@ -373,8 +414,8 @@ final class PlatformDisplays {
             "primary": id == CGMainDisplayID(), "isVirtual": virtual,
             "canRestore": settings.originalModes?[key].map { !$0.matches(mode) } ?? false,
         ]
-        if !virtual {
-            info["modes"] = PlatformDisplayMode.compatibleModes(on: id, current: mode)
+        if !virtual, let cgMode {
+            info["modes"] = PlatformDisplayMode.compatibleModes(on: id, current: cgMode)
         }
         return info
     }
@@ -383,7 +424,7 @@ final class PlatformDisplays {
         var rows = NSScreen.screens.compactMap { screen in
             screen.platformDisplayID.flatMap { row($0, name: screen.localizedName) }
         }
-        if let id = monitor?.displayID, !rows.contains(where: { $0["isVirtual"] as? Bool == true }), let pending = row(id) {
+        if let id = activeVirtualDisplayID, !rows.contains(where: { $0["isVirtual"] as? Bool == true }), let pending = row(id) {
             rows.append(pending)
         }
         return rows

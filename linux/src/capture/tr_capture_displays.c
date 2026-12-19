@@ -4,7 +4,7 @@
 
 #include "tr_capture_internal.h"
 #include "tr_json.h"
-#include "tr_proc.h"
+#include "util/tr_hypr.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -17,10 +17,7 @@ enum {
 };
 
 static int run_hyprctl(const char *const argv[], char **out_buf, size_t *out_len) {
-    int exit_code = -1;
-    int rc = tr_proc_capture(argv, TR_HYPRCTL_TIMEOUT_MS, TR_HYPRCTL_MAX_BYTES,
-                             false, out_buf, out_len, &exit_code);
-    return (rc == 0 && exit_code == 0) ? 0 : -1;
+    return tr_hypr_ctl_run(argv, TR_HYPRCTL_TIMEOUT_MS, TR_HYPRCTL_MAX_BYTES, out_buf, out_len);
 }
 
 int tr_capture_list_displays(tr_display_t *out, int max_out) {
@@ -89,7 +86,8 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
 }
 
 int tr_capture_ensure_headless(int width, int height, int fps, float scale,
-                               char *out_name, size_t out_cap) {
+                               char *out_name, size_t out_cap, bool *out_created) {
+    if (out_created) *out_created = false;
     if (width <= 0)  width = 1920;
     if (height <= 0) height = 1080;
     if (fps <= 0)    fps = 60;
@@ -98,6 +96,9 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
     const char *mon_name = "TAILREMOTE";
     tr_display_t list[TR_MAX_OUTPUTS];
     int n = tr_capture_list_displays(list, TR_MAX_OUTPUTS);
+    if (n < 0) {
+        return -1;
+    }
     bool exists = false;
     for (int i = 0; i < n; i++) {
         if (strcmp(list[i].id, mon_name) == 0) {
@@ -133,6 +134,9 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
         const char *eval_argv[] = {"hyprctl", "eval", lua_expr, NULL};
         if (run_hyprctl(eval_argv, NULL, NULL) != 0) {
             fprintf(stderr, "[capture] hyprctl eval '%s' failed\n", lua_expr);
+            if (!exists) {
+                (void)tr_capture_remove_headless(mon_name);
+            }
             return -1;
         }
     }
@@ -148,6 +152,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
                 if (out_name && out_cap > 0) {
                     snprintf(out_name, out_cap, "%s", mon_name);
                 }
+                if (out_created) *out_created = !exists;
                 return 0;
             }
         }
@@ -156,6 +161,9 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 
     fprintf(stderr, "[capture] timed out waiting for %s %dx%d@%.2f\n",
             mon_name, width, height, (double)scale);
+    if (!exists) {
+        (void)tr_capture_remove_headless(mon_name);
+    }
     return -1;
 }
 

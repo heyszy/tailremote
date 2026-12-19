@@ -121,4 +121,117 @@ final class PlatformTransferTests: XCTestCase {
         controller.transfer.pollPasteboard()
         XCTAssertTrue(events.isEmpty)
     }
+
+    func testPollEmitsMultiFileClipboardBatchAndSkipsDirsAndEmptyFiles() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tailremote-multi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let dirURL = tmp.appendingPathComponent("subdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let emptyURL = tmp.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyURL)
+        let file1 = tmp.appendingPathComponent("one.txt")
+        try Data("alpha".utf8).write(to: file1)
+        let file2 = tmp.appendingPathComponent("two.bin")
+        try Data("beta123".utf8).write(to: file2)
+
+        let transfer = PlatformTransfer()
+        var events: [String] = []
+        transfer.onClipboardEvent = { events.append($0) }
+
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        XCTAssertTrue(pb.writeObjects([dirURL as NSURL, emptyURL as NSURL, file1 as NSURL, file2 as NSURL]))
+
+        transfer.pollPasteboard()
+        XCTAssertEqual(events.count, 1)
+        let payload = try decodeEvent(events[0])
+        XCTAssertEqual(payload["type"] as? String, "clipboard-file")
+        XCTAssertEqual(payload["name"] as? String, "one.txt")
+        let files = try XCTUnwrap(payload["files"] as? [[String: Any]])
+        XCTAssertEqual(files.count, 2)
+        XCTAssertEqual(files[0]["name"] as? String, "one.txt")
+        XCTAssertEqual(files[1]["name"] as? String, "two.bin")
+
+        for item in files {
+            let token = try XCTUnwrap(item["token"] as? String)
+            let entry = try XCTUnwrap(transfer.download(for: token))
+            XCTAssertEqual(entry.name, item["name"] as? String)
+        }
+    }
+
+    func testPollAndClipboardTextSkipConcealedAndTransientPasteboard() throws {
+        let transfer = PlatformTransfer()
+        var events: [String] = []
+        transfer.onClipboardEvent = { events.append($0) }
+
+        let pb = NSPasteboard.general
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            pb.clearContents()
+            let item = NSPasteboardItem()
+            item.setString("super-secret-password", forType: .string)
+            item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
+            XCTAssertTrue(pb.writeObjects([item]))
+
+            transfer.pollPasteboard()
+            XCTAssertTrue(events.isEmpty, "expected \(marker) pasteboard to be skipped")
+            XCTAssertEqual(transfer.clipboardText(), "")
+        }
+
+        // Normal text copied immediately afterward syncs cleanly.
+        pb.clearContents()
+        XCTAssertTrue(pb.setString("plain-after-secret", forType: .string))
+        transfer.pollPasteboard()
+        XCTAssertEqual(events.count, 1)
+        let payload = try decodeEvent(events[0])
+        XCTAssertEqual(payload["type"] as? String, "clipboard-text")
+        XCTAssertEqual(payload["text"] as? String, "plain-after-secret")
+        XCTAssertEqual(transfer.clipboardText(), "plain-after-secret")
+    }
+
+    func testSanitizeFilenameStripsBidiControlsAndPreservesUnicode() throws {
+        XCTAssertEqual(PlatformTransfer.sanitizeFilename("invoice_\u{202E}gpj.exe"), "invoice_gpj.exe")
+
+        let allBidi = "\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}"
+        XCTAssertEqual(PlatformTransfer.sanitizeFilename("a\(allBidi)b.txt"), "ab.txt")
+        XCTAssertTrue(PlatformTransfer.sanitizeFilename("\u{202E}").hasPrefix("file-"))
+
+        XCTAssertEqual(PlatformTransfer.sanitizeFilename("测试_ملف.txt"), "测试_ملف.txt")
+        XCTAssertEqual(PlatformTransfer.sanitizeFilename("photo_🎉_café.png"), "photo_🎉_café.png")
+
+        XCTAssertEqual(
+            PlatformTransfer.parseSafeRelativePath("dir/invoice_\u{202E}gpj.exe", percentDecode: false),
+            ["dir", "invoice_gpj.exe"]
+        )
+        XCTAssertEqual(
+            PlatformTransfer.parseSafeRelativePath("dir/测试_ملف.txt", percentDecode: false),
+            ["dir", "测试_ملف.txt"]
+        )
+        XCTAssertNil(PlatformTransfer.parseSafeRelativePath("dir/.\u{202E}.", percentDecode: false))
+        XCTAssertNil(PlatformTransfer.parseSafeRelativePath("dir/\u{202E}", percentDecode: false))
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tailremote-bidi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let transfer = PlatformTransfer()
+        let r1 = try transfer.createUploadFile(
+            filename: "invoice_\u{202E}gpj.exe",
+            destination: "downloads",
+            baseDirectoryOverride: tmp
+        )
+        try r1.handle?.close()
+        XCTAssertEqual(r1.url.lastPathComponent, "invoice_gpj.exe")
+
+        let r2 = try transfer.createUploadFile(
+            filename: "测试_ملف.txt",
+            destination: "downloads",
+            baseDirectoryOverride: tmp
+        )
+        try r2.handle?.close()
+        XCTAssertEqual(r2.url.lastPathComponent, "测试_ملف.txt")
+    }
 }

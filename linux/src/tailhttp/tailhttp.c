@@ -189,9 +189,11 @@ static void *accept_loop(void *arg) {
             if (ss.ss_family == AF_INET) {
                 struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
                 inet_ntop(AF_INET, &s4->sin_addr, conn->peer_ip, sizeof(conn->peer_ip));
+                conn->peer_port = ntohs(s4->sin_port);
             } else if (ss.ss_family == AF_INET6) {
                 struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
                 inet_ntop(AF_INET6, &s6->sin6_addr, conn->peer_ip, sizeof(conn->peer_ip));
+                conn->peer_port = ntohs(s6->sin6_port);
             }
 
             atomic_fetch_add(&srv->active_conns, 1);

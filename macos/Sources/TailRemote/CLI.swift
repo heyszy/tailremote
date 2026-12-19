@@ -680,6 +680,9 @@ enum TailRemoteCLI {
         let methodStr = String(cString: method)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = methodStr
+        if let localKey = LocalKeyStore.read() {
+            req.setValue(localKey, forHTTPHeaderField: LocalKeyStore.headerName)
+        }
         if methodStr != "GET" && methodStr != "HEAD" {
             req.setValue("http://127.0.0.1:17581", forHTTPHeaderField: "Origin")
         }

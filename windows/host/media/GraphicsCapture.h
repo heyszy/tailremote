@@ -10,6 +10,7 @@
 #include <windows.graphics.directx.direct3d11.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 
 namespace tv {
@@ -21,14 +22,21 @@ class GraphicsCapture {
     using ICaptureSession = ABI::Windows::Graphics::Capture::IGraphicsCaptureSession;
     using ICaptureSession2 = ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2;
     using ICaptureSession3 = ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3;
+    struct __declspec(uuid("67C0EA62-1F85-5061-925A-239BE0AC09CB")) ICaptureSession5 : public IInspectable {
+        virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan* value) = 0;
+        virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan value) = 0;
+    };
     using IFrameArrivedHandler = ABI::Windows::Foundation::ITypedEventHandler<
         ABI::Windows::Graphics::Capture::Direct3D11CaptureFramePool*, IInspectable*>;
 
     class FrameArrivedHandler final : public IFrameArrivedHandler, public IAgileObject {
         std::atomic<ULONG> refs_{1};
-        HANDLE event_;
+        HANDLE event_ = nullptr;
     public:
-        explicit FrameArrivedHandler(HANDLE ev) : event_(ev) {}
+        explicit FrameArrivedHandler(HANDLE ev) noexcept : event_(ev) {}
+        ~FrameArrivedHandler() {
+            if (event_) CloseHandle(event_);
+        }
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
             if (!ppv) return E_POINTER;
             if (riid == __uuidof(IUnknown) || riid == __uuidof(IFrameArrivedHandler)) {
@@ -60,6 +68,7 @@ class GraphicsCapture {
 
     ComPtr<IFramePool> pool_;
     ComPtr<ICaptureSession> session_;
+    ComPtr<IFrameArrivedHandler> handler_;
     HANDLE frameEvent_ = nullptr;
     EventRegistrationToken frameArrivedToken_{};
     bool hasToken_ = false;
@@ -87,10 +96,8 @@ class GraphicsCapture {
             closeClosable(pool_.Get());
             pool_.Reset();
         }
-        if (frameEvent_) {
-            CloseHandle(frameEvent_);
-            frameEvent_ = nullptr;
-        }
+        frameEvent_ = nullptr;
+        handler_.Reset();
     }
 
     GraphicsCapture() = default;
@@ -162,11 +169,16 @@ class GraphicsCapture {
         hr = poolStatics->CreateFreeThreaded(
             d3dDevice.Get(),
             pixelFormat,
-            2, size, &pool_);
+            3, size, &pool_);
         if (FAILED(hr) || !pool_) return fail("WGC CreateFreeThreaded", FAILED(hr) ? hr : E_FAIL);
 
         hr = pool_->CreateCaptureSession(item.Get(), &session_);
         if (FAILED(hr) || !session_) return fail("WGC CreateCaptureSession", FAILED(hr) ? hr : E_FAIL);
+
+        ComPtr<ICaptureSession5> session5;
+        if (SUCCEEDED(session_.As(&session5)) && session5) {
+            session5->put_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan{10000});
+        }
 
         ComPtr<ICaptureSession2> session2;
         ComPtr<ICaptureSession3> session3;
@@ -187,15 +199,15 @@ class GraphicsCapture {
             if (FAILED(hr)) return fail("WGC IsBorderRequired", hr);
         }
 
-        frameEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!frameEvent_) {
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event) {
             if (err) *err = "WGC CreateEventW failed";
             cleanup();
             return false;
         }
-        ComPtr<IFrameArrivedHandler> handler;
-        handler.Attach(static_cast<IFrameArrivedHandler*>(new FrameArrivedHandler(frameEvent_)));
-        hr = pool_->add_FrameArrived(handler.Get(), &frameArrivedToken_);
+        handler_.Attach(static_cast<IFrameArrivedHandler*>(new FrameArrivedHandler(event)));
+        frameEvent_ = event;
+        hr = pool_->add_FrameArrived(handler_.Get(), &frameArrivedToken_);
         if (FAILED(hr)) return fail("WGC add_FrameArrived", hr);
         hasToken_ = true;
 
@@ -292,11 +304,12 @@ public:
 
         if (tryRead()) return true;
         if ((errorOut && *errorOut) || timeout == 0) return false;
-        const ULONGLONG end = GetTickCount64() + timeout;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
         while (true) {
-            const ULONGLONG now = GetTickCount64();
+            const auto now = std::chrono::steady_clock::now();
             if (now >= end) break;
-            const DWORD remaining = static_cast<DWORD>(end - now);
+            const auto remaining = static_cast<DWORD>(
+                std::chrono::ceil<std::chrono::milliseconds>(end - now).count());
             const DWORD wait = WaitForSingleObject(frameEvent_, remaining);
             if (tryRead()) return true;
             if ((errorOut && *errorOut) || wait != WAIT_OBJECT_0) break;

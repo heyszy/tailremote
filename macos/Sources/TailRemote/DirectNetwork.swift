@@ -93,158 +93,86 @@ struct DirectNetworkInterface: Equatable, Sendable {
 }
 
 enum DirectNetwork {
-    enum PeerAddress: Equatable, Sendable {
-        case v4(UInt32)
-        case v6(UInt64, UInt64, scope: String?)
+    static func interfaces() -> [DirectNetworkInterface] {
+        enumerateInterfaces(collectLinkLocal: false).active
+    }
 
-        var isLoopback: Bool {
-            switch self {
-            case .v4(let addr):
-                return (addr & 0xFF00_0000) == 0x7F00_0000
-            case .v6(let hi, let lo, _):
-                return hi == 0 && lo == 1
+    static func resolveHostIP(hostHeader: String?, clientIP: String?) -> String? {
+        let lists = enumerateInterfaces(collectLinkLocal: true)
+        return resolveHostIP(
+            hostHeader: hostHeader,
+            clientIP: clientIP,
+            active: lists.active,
+            linkLocal: lists.linkLocal
+        )
+    }
+
+    private static func normalizeMappedIPv4(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("["), value.hasSuffix("]") {
+            value = String(value.dropFirst().dropLast())
+        }
+        if value.lowercased().hasPrefix("::ffff:") {
+            let tail = String(value.dropFirst(7))
+            let parts = tail.split(separator: ".")
+            if parts.count == 4, parts.allSatisfy({ Int($0).map({ (0...255).contains($0) }) ?? false }) {
+                return tail
             }
         }
+        return value
     }
 
-    static func parsePeerAddress(_ raw: String) -> PeerAddress? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.utf8.contains(0) else { return nil }
-        var host = trimmed[...]
-        if host.hasPrefix("[") {
-            guard host.hasSuffix("]") else { return nil }
-            host = host.dropFirst().dropLast()
-        }
-        var rawZone: String?
-        if let pct = host.firstIndex(of: "%") {
-            let zone = host[host.index(after: pct)...]
-            guard !zone.isEmpty else { return nil }
-            rawZone = String(zone)
-            host = host[..<pct]
-        }
-        guard !host.isEmpty else { return nil }
-        let ip = String(host)
-
-        var v4 = in_addr()
-        if ip.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
-            return .v4(UInt32(bigEndian: v4.s_addr))
-        }
-
-        var v6 = in6_addr()
-        if ip.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
-            return peerAddress(fromIPv6: v6, rawZone: rawZone)
-        }
-        return nil
-    }
-
-    static func isLocalPeerIP(_ rawIP: String?) -> Bool {
-        guard let rawIP, let target = parsePeerAddress(rawIP) else { return false }
-        if target.isLoopback { return true }
-
-        var pointer: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&pointer) == 0, let first = pointer else { return false }
-        defer { freeifaddrs(first) }
-
-        var cursor: UnsafeMutablePointer<ifaddrs>? = first
-        while let current = cursor {
-            defer { cursor = current.pointee.ifa_next }
-            let flags = Int32(current.pointee.ifa_flags)
-            guard (flags & IFF_UP) != 0, let addr = current.pointee.ifa_addr else { continue }
-            switch target {
-            case .v4(let targetV4):
-                guard addr.pointee.sa_family == UInt8(AF_INET),
-                      Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else { continue }
-                let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                if UInt32(bigEndian: sin.sin_addr.s_addr) == targetV4 { return true }
-            case .v6:
-                guard addr.pointee.sa_family == UInt8(AF_INET6),
-                      Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else { continue }
-                let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-                let ifName = current.pointee.ifa_name.map { String(cString: $0) }
-                let candidate = peerAddress(
-                    fromIPv6: sin6.sin6_addr,
-                    scopeID: sin6.sin6_scope_id,
-                    fallbackZone: ifName
-                )
-                if candidate == target { return true }
+    static func resolveHostIP(
+        hostHeader: String?,
+        clientIP: String?,
+        active: [DirectNetworkInterface],
+        linkLocal: [DirectNetworkInterface]
+    ) -> String? {
+        guard !active.isEmpty || !linkLocal.isEmpty else { return nil }
+        if let rawHost = hostHeader {
+            let host = normalizeMappedIPv4(stripPort(rawHost))
+            if let matched = active.first(where: { $0.address == host }) {
+                return matched.address
+            }
+            if isLinkLocalIPv4(host),
+               let matched = linkLocal.first(where: { $0.address == host }) {
+                return matched.address
             }
         }
-        return false
-    }
-
-    static func isLocalPeerIP(_ rawIP: String?, localAddresses: [String]) -> Bool {
-        guard let rawIP, let target = parsePeerAddress(rawIP) else { return false }
-        if target.isLoopback { return true }
-        return localAddresses.contains { parsePeerAddress($0) == target }
-    }
-
-    private static func canonicalScope(rawZone: String?, scopeID: UInt32, fallbackZone: String? = nil) -> String? {
-        if let rawZone, !rawZone.isEmpty {
-            if let numeric = UInt32(rawZone), numeric != 0 {
-                return interfaceName(forIndex: numeric) ?? String(numeric)
-            }
-            return rawZone.lowercased()
-        }
-        if scopeID != 0 {
-            return interfaceName(forIndex: scopeID) ?? String(scopeID)
-        }
-        if let fallbackZone, !fallbackZone.isEmpty {
-            return fallbackZone.lowercased()
-        }
-        return nil
-    }
-
-    private static func interfaceName(forIndex index: UInt32) -> String? {
-        var buf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-        guard if_indextoname(index, &buf) != nil else { return nil }
-        return String(cString: buf).lowercased()
-    }
-
-    private static func peerAddress(
-        fromIPv6 addr: in6_addr,
-        rawZone: String? = nil,
-        scopeID: UInt32 = 0,
-        fallbackZone: String? = nil
-    ) -> PeerAddress {
-        var copy = addr
-        return withUnsafeBytes(of: &copy) { raw in
-            let b = raw.bindMemory(to: UInt8.self)
-            var isV4Mapped = b[10] == 0xFF && b[11] == 0xFF
-            if isV4Mapped {
-                for i in 0..<10 where b[i] != 0 {
-                    isV4Mapped = false
-                    break
+        if let rawClientIP = clientIP {
+            let clientIP = normalizeMappedIPv4(rawClientIP)
+            let clientParts = clientIP.split(separator: ".")
+            if clientParts.count == 4,
+               let a = Int(clientParts[0]), let b = Int(clientParts[1]),
+               let c = Int(clientParts[2]), let d = Int(clientParts[3]),
+               (0...255).contains(a), (0...255).contains(b),
+               (0...255).contains(c), (0...255).contains(d) {
+                let pool = (a == 169 && b == 254) ? linkLocal : active
+                if !pool.isEmpty {
+                    let prefix24 = "\(a).\(b).\(c)."
+                    if let matched = pool.first(where: { $0.address.hasPrefix(prefix24) }) {
+                        return matched.address
+                    }
+                    let prefix16 = "\(a).\(b)."
+                    if let matched = pool.first(where: { $0.address.hasPrefix(prefix16) }) {
+                        return matched.address
+                    }
                 }
             }
-            if isV4Mapped {
-                let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
-                return .v4(v4)
-            }
-            let isLinkLocal = b[0] == 0xFE && (b[1] & 0xC0) == 0x80
-            let kameScope: UInt32 = isLinkLocal ? ((UInt32(b[2]) << 8) | UInt32(b[3])) : 0
-            var hi: UInt64 = 0
-            for i in 0..<8 {
-                let byte = (isLinkLocal && (i == 2 || i == 3)) ? 0 : b[i]
-                hi = (hi << 8) | UInt64(byte)
-            }
-            var lo: UInt64 = 0
-            for i in 8..<16 {
-                lo = (lo << 8) | UInt64(b[i])
-            }
-            let scope: String? = isLinkLocal
-                ? canonicalScope(rawZone: rawZone, scopeID: scopeID != 0 ? scopeID : kameScope, fallbackZone: fallbackZone)
-                : nil
-            return .v6(hi, lo, scope: scope)
         }
+        return active.first?.address
     }
 
-    static func interfaces() -> [DirectNetworkInterface] {
+    private static func enumerateInterfaces(
+        collectLinkLocal: Bool
+    ) -> (active: [DirectNetworkInterface], linkLocal: [DirectNetworkInterface]) {
         var pointer: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return ([], []) }
         defer { freeifaddrs(first) }
 
         var seen: [String] = []
-        var results: [DirectNetworkInterface] = []
+        var activeResults: [DirectNetworkInterface] = []
+        var linkLocalResults: [DirectNetworkInterface] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             defer { cursor = current.pointee.ifa_next }
@@ -260,46 +188,37 @@ enum DirectNetwork {
                               &hostBuffer, socklen_t(hostBuffer.count),
                               nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            guard !isExcludedIPv4(ip), !seen.contains(ip) else { continue }
+            let isLinkLocal = isLinkLocalIPv4(ip)
+            if !isLinkLocal && isExcludedIPv4(ip) { continue }
+            if isLinkLocal && !collectLinkLocal { continue }
+            guard !seen.contains(ip) else { continue }
             seen.append(ip)
 
             let name = String(cString: current.pointee.ifa_name)
             let kind = classify(ip: ip, interfaceName: name)
-            results.append(DirectNetworkInterface(name: name, address: ip, label: "\(kind) · \(ip)"))
+            let item = DirectNetworkInterface(name: name, address: ip, label: "\(kind) · \(ip)")
+            if isLinkLocal {
+                linkLocalResults.append(item)
+            } else {
+                activeResults.append(item)
+            }
         }
 
-        return results.insertionSorted { lhs, rhs in
+        let sortedActive = activeResults.insertionSorted { lhs, rhs in
             let lRank = sortRank(lhs)
             let rRank = sortRank(rhs)
             if lRank != rRank { return lRank < rRank }
             if lhs.name != rhs.name { return lhs.name < rhs.name }
             return lhs.address < rhs.address
         }
-    }
-
-    static func resolveHostIP(hostHeader: String?, clientIP: String?) -> String? {
-        let active = interfaces()
-        guard !active.isEmpty else { return nil }
-        if let rawHost = hostHeader {
-            let host = stripPort(rawHost)
-            if let matched = active.first(where: { $0.address == host }) {
-                return matched.address
-            }
+        let sortedLinkLocal = linkLocalResults.insertionSorted { lhs, rhs in
+            let lEn = lhs.name.hasPrefix("en") ? 0 : 1
+            let rEn = rhs.name.hasPrefix("en") ? 0 : 1
+            if lEn != rEn { return lEn < rEn }
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.address < rhs.address
         }
-        if let clientIP {
-            let clientParts = clientIP.split(separator: ".")
-            if clientParts.count == 4 {
-                let prefix24 = clientParts.prefix(3).joined(separator: ".") + "."
-                if let matched = active.first(where: { $0.address.hasPrefix(prefix24) }) {
-                    return matched.address
-                }
-                let prefix16 = clientParts.prefix(2).joined(separator: ".") + "."
-                if let matched = active.first(where: { $0.address.hasPrefix(prefix16) }) {
-                    return matched.address
-                }
-            }
-        }
-        return active.first?.address
+        return (sortedActive, sortedLinkLocal)
     }
 
     static func shareURL(ip: String, port: UInt16, token: String) -> String {
@@ -320,9 +239,13 @@ enum DirectNetwork {
         "http://\(ip):\(port)"
     }
 
+    static func isLinkLocalIPv4(_ ip: String) -> Bool {
+        ip.hasPrefix("169.254.")
+    }
+
     static func isExcludedIPv4(_ ip: String) -> Bool {
         ip.hasPrefix("127.") ||
-        ip.hasPrefix("169.254.") ||
+        isLinkLocalIPv4(ip) ||
         ip.hasPrefix("198.18.") ||
         ip.hasPrefix("198.19.")
     }
@@ -471,7 +394,29 @@ enum SettingsStore {
         try writeDictionaryUnlocked(dict, to: url)
     }
 
+    private static func repairPrivatePermissions(for url: URL) {
+        let uid = geteuid()
+        let dir = url.deletingLastPathComponent()
+        if dir.standardizedFileURL != FileManager.default.temporaryDirectory.standardizedFileURL {
+            var dst = stat()
+            if Darwin.lstat(dir.path, &dst) == 0,
+               (dst.st_mode & S_IFMT) == S_IFDIR,
+               dst.st_uid == uid,
+               (dst.st_mode & 0o777) != 0o700 {
+                _ = Darwin.chmod(dir.path, 0o700)
+            }
+        }
+        var fst = stat()
+        if Darwin.lstat(url.path, &fst) == 0,
+           (fst.st_mode & S_IFMT) == S_IFREG,
+           fst.st_uid == uid,
+           (fst.st_mode & 0o777) != 0o600 {
+            _ = Darwin.chmod(url.path, 0o600)
+        }
+    }
+
     private static func readDictionaryUnlocked(from url: URL) -> [String: Any] {
+        repairPrivatePermissions(for: url)
         guard let data = try? Data(contentsOf: url),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
@@ -480,8 +425,265 @@ enum SettingsStore {
     }
 
     private static func writeDictionaryUnlocked(_ dict: [String: Any], to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        repairPrivatePermissions(for: url)
         let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: url, options: .atomic)
+        let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+        }
+        guard Darwin.fchmod(fd, 0o600) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            closed = true
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        let writeErr: Int32 = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return 0 }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return errno
+                }
+                written += n
+            }
+            return 0
+        }
+        if writeErr != 0 || Darwin.fsync(fd) != 0 {
+            let err = writeErr != 0 ? writeErr : errno
+            _ = Darwin.close(fd)
+            closed = true
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        let closeRc = Darwin.close(fd)
+        closed = true
+        if closeRc != 0 {
+            let err = errno
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        if Darwin.rename(tmpPath, url.path) != 0 {
+            let err = errno
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+    }
+}
+
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ op: Int32) -> Int32
+
+enum LocalKeyStore {
+    static let headerName = "X-TailRemote-Local"
+    static let keyByteCount = 32
+    static let keyHexLength = keyByteCount * 2
+
+    static var defaultURL: URL {
+        SettingsStore.defaultURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("local.key")
+    }
+
+    static func generateKey() -> String {
+        var bytes = [UInt8](repeating: 0, count: keyByteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { return "" }
+        let hex: [UInt8] = Array("0123456789abcdef".utf8)
+        var chars = [UInt8]()
+        chars.reserveCapacity(keyHexLength)
+        for b in bytes {
+            chars.append(hex[Int(b >> 4)])
+            chars.append(hex[Int(b & 0x0F)])
+        }
+        return String(decoding: chars, as: UTF8.self)
+    }
+
+    static func isValidKey(_ key: String) -> Bool {
+        let bytes = Array(key.utf8)
+        guard bytes.count == keyHexLength else { return false }
+        for b in bytes {
+            let isDigit = b >= 0x30 && b <= 0x39
+            let isLowerHex = b >= 0x61 && b <= 0x66
+            if !isDigit && !isLowerHex { return false }
+        }
+        return true
+    }
+
+    private static func acquireLock(for url: URL, createDir: Bool) throws -> Int32 {
+        let dir = url.deletingLastPathComponent()
+        if createDir {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let uid = geteuid()
+        var dst = stat()
+        guard Darwin.lstat(dir.path, &dst) == 0,
+              (dst.st_mode & S_IFMT) == S_IFDIR else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR))
+        }
+        if dst.st_uid == uid {
+            if createDir,
+               dir.standardizedFileURL != FileManager.default.temporaryDirectory.standardizedFileURL,
+               (dst.st_mode & 0o777) != 0o700 {
+                guard Darwin.chmod(dir.path, 0o700) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            }
+        } else if !(dst.st_uid == 0 && (dst.st_mode & S_ISVTX) != 0) {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+        }
+
+        let lockPath = url.path + ".lock"
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var lst = stat()
+        guard Darwin.fstat(fd, &lst) == 0,
+              (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_uid == uid else {
+            _ = Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+        while posixFlock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            let err = errno
+            _ = Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return fd
+    }
+
+    private static func releaseLock(_ fd: Int32) {
+        _ = posixFlock(fd, LOCK_UN)
+        _ = Darwin.close(fd)
+    }
+
+    static func write(_ key: String, to url: URL = defaultURL) throws {
+        guard isValidKey(key) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+        }
+        let lockFD = try acquireLock(for: url, createDir: true)
+        defer { releaseLock(lockFD) }
+        let dir = url.deletingLastPathComponent()
+
+        let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+        }
+        guard Darwin.fchmod(fd, 0o600) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            closed = true
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        let data = Data((key + "\n").utf8)
+        let writeErr: Int32 = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return 0 }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return errno
+                }
+                written += n
+            }
+            return 0
+        }
+        if writeErr != 0 || Darwin.fsync(fd) != 0 {
+            let err = writeErr != 0 ? writeErr : errno
+            _ = Darwin.close(fd)
+            closed = true
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        let closeRc = Darwin.close(fd)
+        closed = true
+        if closeRc != 0 {
+            let err = errno
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        if Darwin.rename(tmpPath, url.path) != 0 {
+            let err = errno
+            _ = Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+    }
+
+    static func read(from url: URL = defaultURL) -> String? {
+        let uid = geteuid()
+        let dir = url.deletingLastPathComponent()
+        var dst = stat()
+        guard Darwin.lstat(dir.path, &dst) == 0,
+              (dst.st_mode & S_IFMT) == S_IFDIR,
+              dst.st_uid == uid || (dst.st_uid == 0 && (dst.st_mode & S_ISVTX) != 0) else {
+            return nil
+        }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var fst = stat()
+        guard Darwin.fstat(fd, &fst) == 0,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_uid == uid,
+              (fst.st_mode & 0o077) == 0,
+              fst.st_size > 0,
+              fst.st_size <= 256 else {
+            return nil
+        }
+        var buf = [UInt8](repeating: 0, count: Int(fst.st_size))
+        var total = 0
+        while total < buf.count {
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress!.advanced(by: total), raw.count - total)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            total += n
+        }
+        let trimmed = String(decoding: buf.prefix(total), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return isValidKey(trimmed) ? trimmed : nil
+    }
+
+    static func remove(at url: URL = defaultURL, matching expectedKey: String? = nil) {
+        guard let lockFD = try? acquireLock(for: url, createDir: false) else { return }
+        defer { releaseLock(lockFD) }
+        if let expectedKey {
+            guard let current = read(from: url),
+                  DirectNetworkConfig.constantTimeEqual(current, expectedKey) else {
+                return
+            }
+        }
+        _ = Darwin.unlink(url.path)
     }
 }

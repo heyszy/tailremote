@@ -11,6 +11,43 @@ struct Handle {
     HANDLE h = nullptr;
     ~Handle() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
 };
+
+struct ScHandle {
+    SC_HANDLE h = nullptr;
+    ~ScHandle() { if (h) CloseServiceHandle(h); }
+};
+
+std::wstring queryTailscaleServiceBinaryPath() {
+    ScHandle scm{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!scm.h) return {};
+    ScHandle svc{OpenServiceW(scm.h, L"Tailscale", SERVICE_QUERY_CONFIG)};
+    if (!svc.h) return {};
+    DWORD needed = 0;
+    if (QueryServiceConfigW(svc.h, nullptr, 0, &needed) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0) {
+        return {};
+    }
+    std::vector<BYTE> buf(needed);
+    auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
+    if (!QueryServiceConfigW(svc.h, cfg, needed, &needed) || !cfg->lpBinaryPathName) {
+        return {};
+    }
+    return cfg->lpBinaryPathName;
+}
+
+std::wstring resolveTailscaleExe() {
+    PWSTR programFiles = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &programFiles)) && programFiles) {
+        auto exe = fs::join(fs::join(programFiles, L"Tailscale"), L"tailscale.exe");
+        CoTaskMemFree(programFiles);
+        if (fs::isRegularFile(exe)) return exe;
+    } else if (programFiles) {
+        CoTaskMemFree(programFiles);
+    }
+    auto exe = tailscaleCliFromServiceBinaryPath(queryTailscaleServiceBinaryPath());
+    if (!exe.empty() && fs::isRegularFile(exe)) return exe;
+    return {};
+}
 } // namespace
 
 std::wstring executableDirectory() {
@@ -29,11 +66,9 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
         err = msg;
         return false;
     };
-    PWSTR programFiles = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &programFiles)) || !programFiles)
-        return fail(TailnetErrKind::Fatal, "Cannot locate Program Files");
-    auto exe = fs::join(fs::join(programFiles, L"Tailscale"), L"tailscale.exe");
-    CoTaskMemFree(programFiles);
+    auto exe = resolveTailscaleExe();
+    if (exe.empty())
+        return fail(TailnetErrKind::Fatal, "Install Tailscale for Windows");
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     Handle reader, writer;
     if (!CreatePipe(&reader.h, &writer.h, &sa, 0))
@@ -157,29 +192,6 @@ TailnetResult readTailnet() {
 }
 
 bool configureServe(const Tailnet& net, std::string& err, TailnetErrKind* kindOut) {
-    if (kindOut) *kindOut = TailnetErrKind::None;
-    std::string raw;
-    if (!tailscale(L"serve status --json", raw, err, kindOut)) return false;
-    auto configDoc = JsonDoc::parse(raw);
-    auto config = configDoc.root();
-    auto failFatal = [&](const char* msg) {
-        if (kindOut) *kindOut = TailnetErrKind::Fatal;
-        err = msg;
-        return false;
-    };
-    switch (evaluateServeConfig(config, net.authority)) {
-        case ServeRouteState::AlreadyConfigured:
-            return true;
-        case ServeRouteState::PublicFunnel:
-            return failFatal("Port 7443 has public Funnel access enabled");
-        case ServeRouteState::Conflict:
-            return failFatal("Tailscale port 7443 already serves a different application.");
-        case ServeRouteState::NeedsConfigure:
-            break;
-    }
-    if (net.certDomains.empty())
-        return failFatal("Enable MagicDNS and HTTPS Certificates in your Tailscale Admin Console (https://login.tailscale.com/admin/dns).");
-    std::string ignored;
-    return tailscale(L"serve --bg --https=7443 http://127.0.0.1:17581", ignored, err, kindOut);
+    return configureServeWith(net, err, kindOut, tailscale);
 }
 } // namespace tv

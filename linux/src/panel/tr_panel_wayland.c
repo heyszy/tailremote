@@ -222,6 +222,123 @@ static void draw_and_commit(tr_wl_panel_t *p) {
     p->dirty = false;
 }
 
+typedef struct {
+    tr_wl_panel_t *panel;
+    uint16_t host_port;
+    bool fuzz_mode;
+} tr_refresh_job_t;
+
+static void *refresh_worker_main(void *arg) {
+    tr_refresh_job_t *job = (tr_refresh_job_t *)arg;
+    tr_wl_panel_t *p = job->panel;
+
+    tr_panel_state_t *snap = (tr_panel_state_t *)calloc(1, sizeof(*snap));
+    if (snap) {
+        tr_panel_refresh_live_state(snap, job->host_port, job->fuzz_mode);
+    }
+
+    if (p->refresh_mu_init) {
+        pthread_mutex_lock(&p->refresh_mu);
+        free(p->refresh_result);
+        p->refresh_result = snap;
+        p->refresh_done = true;
+        pthread_mutex_unlock(&p->refresh_mu);
+    } else {
+        free(snap);
+    }
+
+    if (p->wake_evfd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(p->wake_evfd, &one, sizeof(one));
+        (void)wr;
+    }
+
+    free(job);
+    return NULL;
+}
+
+void tr_panel_invalidate_refresh(tr_wl_panel_t *p) {
+    if (!p) return;
+    p->refresh_gen++;
+    if (p->refresh_thread_active) {
+        p->refresh_queued = true;
+    }
+}
+
+void tr_panel_start_refresh_async(tr_wl_panel_t *p) {
+    if (!p || !p->refresh_mu_init) return;
+    if (p->refresh_thread_active) {
+        p->refresh_queued = true;
+        return;
+    }
+    tr_refresh_job_t *job = (tr_refresh_job_t *)calloc(1, sizeof(*job));
+    if (!job) return;
+    job->panel = p;
+    job->host_port = p->cfg.host_port;
+    job->fuzz_mode = (p->cfg.fuzz_steps > 0);
+    p->refresh_start_gen = p->refresh_gen;
+
+    pthread_mutex_lock(&p->refresh_mu);
+    p->refresh_done = false;
+    pthread_mutex_unlock(&p->refresh_mu);
+
+    if (pthread_create(&p->refresh_thread, NULL, refresh_worker_main, job) == 0) {
+        p->refresh_thread_active = true;
+    } else {
+        free(job);
+    }
+}
+
+void tr_panel_poll_refresh_result(tr_wl_panel_t *p) {
+    if (!p || !p->refresh_thread_active || !p->refresh_mu_init) return;
+
+    bool done = false;
+    tr_panel_state_t *snap = NULL;
+    pthread_mutex_lock(&p->refresh_mu);
+    if (p->refresh_done) {
+        done = true;
+        snap = p->refresh_result;
+        p->refresh_result = NULL;
+        p->refresh_done = false;
+    }
+    pthread_mutex_unlock(&p->refresh_mu);
+    if (!done) return;
+
+    pthread_join(p->refresh_thread, NULL);
+    p->refresh_thread_active = false;
+
+    if (snap) {
+        if (p->refresh_start_gen == p->refresh_gen) {
+            tr_panel_merge_live_state(&p->state, snap);
+            tr_panel_relayout(p);
+        }
+        free(snap);
+    }
+    p->last_refresh_ms = tr_panel_monotonic_ms();
+    if (p->refresh_queued) {
+        p->refresh_queued = false;
+        tr_panel_start_refresh_async(p);
+    }
+}
+
+void tr_panel_cleanup_refresh(tr_wl_panel_t *p) {
+    if (!p) return;
+    if (p->refresh_thread_active) {
+        pthread_join(p->refresh_thread, NULL);
+        p->refresh_thread_active = false;
+    }
+    if (p->refresh_mu_init) {
+        pthread_mutex_lock(&p->refresh_mu);
+        free(p->refresh_result);
+        p->refresh_result = NULL;
+        p->refresh_done = false;
+        pthread_mutex_unlock(&p->refresh_mu);
+        pthread_mutex_destroy(&p->refresh_mu);
+        p->refresh_mu_init = false;
+    }
+    p->refresh_queued = false;
+}
+
 int tr_panel_run(const tr_panel_config_t *cfg) {
     tr_wl_panel_t p;
     memset(&p, 0, sizeof(p));
@@ -275,10 +392,12 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
     if (pthread_mutex_init(&p.update_mu, NULL) == 0) {
         p.update_mu_init = true;
     }
+    if (pthread_mutex_init(&p.refresh_mu, NULL) == 0) {
+        p.refresh_mu_init = true;
+    }
     const char *no_probe_env = getenv("TAILREMOTE_PANEL_NO_PEER_PROBE");
     bool enable_peer_probe = (p.cfg.fuzz_steps == 0) && (!no_probe_env || no_probe_env[0] == '\0');
     if (enable_peer_probe) {
-        (void)tr_panel_curl_load(&p.curl);
         if (pthread_mutex_init(&p.probe_mu, NULL) == 0) {
             p.probe_mu_init = true;
         }
@@ -286,9 +405,16 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
         p.state.peers_scanning = true;
         p.next_probe_ms = tr_panel_monotonic_ms();
     }
-    tr_panel_refresh_live_state(&p.state, p.cfg.host_port, p.cfg.fuzz_steps > 0);
+    if (p.cfg.fuzz_steps > 0) {
+        tr_panel_refresh_live_state(&p.state, p.cfg.host_port, true);
+    } else {
+        tr_panel_init_state_defaults(&p.state);
+    }
     tr_panel_compute_layout(p.width, p.height, &p.state, &p.layout);
     p.last_refresh_ms = tr_panel_monotonic_ms();
+    if (p.cfg.fuzz_steps == 0) {
+        tr_panel_start_refresh_async(&p);
+    }
     init_omarchy_watch(&p);
 
     if (p.gfx.has_wlcursor) {
@@ -427,12 +553,16 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
             tr_panel_start_peer_probe_async(&p);
         }
 
-        /* Periodic live status refresh every 4s */
+        /* Harvest async live-state refresh & kick periodic refresh every 4s */
+        tr_panel_poll_refresh_result(&p);
         if (now - p.last_refresh_ms >= 4000) {
-            tr_panel_refresh_live_state(&p.state, p.cfg.host_port, p.cfg.fuzz_steps > 0);
-            tr_panel_compute_layout(p.width, p.height, &p.state, &p.layout);
+            if (p.cfg.fuzz_steps > 0) {
+                tr_panel_refresh_live_state(&p.state, p.cfg.host_port, true);
+                tr_panel_relayout(&p);
+            } else if (!p.refresh_thread_active) {
+                tr_panel_start_refresh_async(&p);
+            }
             p.last_refresh_ms = now;
-            p.dirty = true;
         }
 
         if (p.dirty && p.configured) {
@@ -466,7 +596,8 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
 
         int timeout_ms = (p.cfg.fuzz_steps > 0 && p.configured) ? 5
                        : (any_clip_pending ? 20
-                       : (any_active_timer || p.probe_thread_active || p.wake_thread_active || p.update_thread_active ? 80 : 500));
+                       : (any_active_timer || p.probe_thread_active || p.wake_thread_active ||
+                          p.update_thread_active || p.refresh_thread_active ? 80 : 500));
 
         struct pollfd pfds[3];
         nfds_t nfds = 1;
@@ -520,6 +651,7 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
 
 cleanup:
     tr_panel_cleanup_pending_clips(&p);
+    tr_panel_cleanup_refresh(&p);
     tr_panel_cleanup_update(&p);
     tr_panel_cleanup_wake(&p);
     if (p.probe_thread_active) {
@@ -531,7 +663,6 @@ cleanup:
         pthread_mutex_destroy(&p.probe_mu);
         p.probe_mu_init = false;
     }
-    tr_panel_curl_unload(&p.curl);
     if (p.inotify_fd >= 0) close(p.inotify_fd);
     shm_buf_destroy(&p.bufs[0]);
     shm_buf_destroy(&p.bufs[1]);

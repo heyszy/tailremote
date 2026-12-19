@@ -61,13 +61,19 @@ RECT resolveDisplayBounds(const std::string& displayId) {
 }
 } // namespace
 
-void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
-                           const std::function<bool(const Req&)>& local,
-                           const std::function<std::vector<Display>()>& available,
-                           std::mutex& mutex, Tailnet& net, Rtc& rtc, Transfer& transfer,
-                           SessionMap& sessions, DirectConfig& directCfg,
-                           std::string& lastSessionError, uint64_t& lastSessionErrorAtMs,
-                           std::optional<std::chrono::steady_clock::time_point>& idleSince) {
+void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
+    auto& test = state.test;
+    auto& local = state.local;
+    auto& available = state.available;
+    auto& mutex = state.mutex;
+    auto& net = state.net;
+    auto& rtc = state.rtc;
+    auto& transfer = state.transfer;
+    auto& sessions = state.sessions;
+    auto& directCfg = state.directCfg;
+    auto& lastSessionError = state.lastSessionError;
+    auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
+    auto& idleSince = state.idleSince;
     auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
     auto control = [&, ownerOf](const Req& r, Res& res){
         std::vector<std::shared_ptr<Session>> kicked;
@@ -116,10 +122,30 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
         if (!offer["displayID"].isString()) return replyError(res, "Missing displayID", 400);
         const auto displayID = offer.str("displayID");
         const bool showCursor = offer.boolean("showCursor", false);
+        std::string clientId;
+        if (offer["clientId"].isString()) {
+            clientId = offer.str("clientId");
+            const auto first = clientId.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) {
+                clientId.clear();
+            } else {
+                const auto last = clientId.find_last_not_of(" \t\r\n");
+                clientId = clientId.substr(first, last - first + 1);
+                if (clientId.size() > 64) clientId.resize(64);
+            }
+        }
+        auto survivingSessions = [&]() -> size_t {
+            if (clientId.empty()) return sessions.size();
+            size_t count = 0;
+            for (const auto& [sid, active] : sessions) {
+                if (active.clientId == clientId) ++count;
+            }
+            return count;
+        };
         Display targetDisplay{};
         {
             std::lock_guard lock(mutex);
-            if (sessions.size() >= 8) return replyError(res, "Host session limit reached", 429);
+            if (survivingSessions() >= 8) return replyError(res, "Host session limit reached", 429);
             if (isDirect) {
                 if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token)) {
                     return replyError(res, "Authentication required.", 401);
@@ -148,14 +174,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
         const char* rejectMsg = nullptr;
         {
             std::lock_guard lock(mutex);
-            if (sessions.size() >= 8) {
+            if (survivingSessions() >= 8) {
                 rejectStatus = 429;
                 rejectMsg = "Host session limit reached";
             } else if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
                 rejectStatus = 401;
                 rejectMsg = "Authentication required.";
             } else {
-                sessions.emplace(key, Active{owner, targetDisplay.id, ip, isDirect, session});
+                sessions.emplace(key, Active{owner, ip, clientId, isDirect, session});
                 idleSince.reset();
             }
         }
@@ -168,6 +194,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                 std::lock_guard lock(mutex);
                 sessions.erase(key);
                 lastSessionError = msg;
+                state.lastSessionErrorCode.clear();
                 lastSessionErrorAtMs = GetTickCount64();
             }
             return replyError(res, msg, 400);
@@ -201,18 +228,37 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                 maxHeight = static_cast<int>(mh);
             }
         }
+        const bool hdr = offer.boolean("hdr", false);
         std::string sdp, ansErr;
         if (!session->answer(offer.str("sdp"), ip, offer.boolean("audio",false), sdp, ansErr,
-                             codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight)) {
+                             codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight, hdr)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
-        if (isDirect) {
+        std::vector<std::shared_ptr<Session>> displaced;
+        {
             std::lock_guard lock(mutex);
-            if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token) ||
-                sessions.find(key) == sessions.end()) {
+            if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
                 sessions.erase(key);
                 return replyError(res, "Authentication required.", 401);
             }
+            if (sessions.find(key) == sessions.end()) {
+                return replyError(res, isDirect ? "Authentication required." : "Session closed", isDirect ? 401 : 404);
+            }
+            if (!clientId.empty()) {
+                for (auto it = sessions.begin(); it != sessions.end(); ) {
+                    if (it->first != key && it->second.clientId != clientId) {
+                        displaced.push_back(std::move(it->second.session));
+                        it = sessions.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+        if (!displaced.empty()) {
+            const std::string msg = "session-replaced";
+            for (const auto& s : displaced) s->sendMessage(msg);
+            displaced.clear();
         }
         auto doc = MutJsonDoc::object();
         doc.root().set("sessionID", key)
@@ -240,7 +286,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                     }
                 }
             }
-            if (r.method == "DELETE") sessions.erase(i);
+            if (r.method == "DELETE") {
+                recordSessionDiagLocked(state, session->diagnostics());
+                sessions.erase(i);
+            }
         }
         if (r.method == "DELETE") return replyEmpty(res);
         if (r.method == "POST" && r.path.ends_with("/stream")) {
@@ -296,12 +345,6 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                 return replyError(res, session->expired() ? "Session closed" : "Could not switch display",
                                   session->expired() ? 404 : 500);
             }
-            {
-                std::lock_guard lock(mutex);
-                if (auto i = sessions.find(r.segment); i != sessions.end() && i->second.session == session) {
-                    i->second.displayID = session->currentDisplayId();
-                }
-            }
             return replyEmpty(res);
         }
         if (r.method == "POST") {
@@ -327,8 +370,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                   .set("targetBitrate", s.targetBitrate)
                   .set("maxBitrate", s.maxBitrate)
                   .set("captureFps", s.captureFps.load())
+                  .set("hdr", s.hdr)
                   .set("totalEncodeTime", s.seconds)
                   .set("error", s.error);
+        if (!s.errorCode.empty()) doc.root().set("errorCode", s.errorCode);
         if (!networkPath.empty()) doc.root().set("networkPath", networkPath);
         reply(res, doc);
     };
@@ -500,12 +545,12 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
     });
     srv.Get("/api/files/download", [&](const Req& r, Res& res){
         auto token = r.get_param_value("token");
-        auto entry = token.empty() ? std::nullopt : transfer.lookupDownload(token);
-        if (!entry) return replyError(res, "File is no longer available.", 404);
-        if (!res.file(entry->path, "application/octet-stream"))
+        auto opened = token.empty() ? std::nullopt : transfer.openDownload(token);
+        if (!opened) return replyError(res, "File is no longer available.", 404);
+        if (!res.file(opened->handle, "application/octet-stream"))
             return replyError(res, "File is no longer available.", 404);
         std::string ascii, encoded;
-        for (unsigned char c : entry->name) {
+        for (unsigned char c : opened->name) {
             ascii.push_back((c >= 32 && c < 127 && c != '"' && c != '\\') ? static_cast<char>(c) : '_');
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                 c == '-' || c == '_' || c == '.' || c == '~') {

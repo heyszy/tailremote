@@ -23,8 +23,10 @@ const char* querySystemCursorShape() {
         {LoadCursorW(nullptr, IDC_ARROW),       "default"},
     };
     CURSORINFO ci{sizeof(ci)};
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor)
+    if (!GetCursorInfo(&ci))
         return "default";
+    if (isSystemCursorHidden(true, ci.flags, ci.hCursor != nullptr))
+        return "none";
     for (const auto& e : kCursors) {
         if (ci.hCursor == e.handle) return e.css;
     }

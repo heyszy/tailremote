@@ -1,17 +1,14 @@
 #include "tr_input_hypr.h"
 #include "tr_json.h"
+#include "util/tr_hypr.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -52,40 +49,7 @@ static bool is_virtual_kbd_name(const char *name) {
 }
 
 bool tr_input_hypr_validate_sig(const char *sig) {
-    if (!sig || !sig[0]) {
-        return false;
-    }
-    size_t len = 0;
-    for (const char *p = sig; *p; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x21u || c > 0x7Eu || c == '/' || c == '\\') {
-            return false;
-        }
-        if (c == '.' && p[1] == '.') {
-            return false;
-        }
-        if (++len >= 128u) {
-            return false;
-        }
-    }
-    if (strcmp(sig, ".") == 0 || strcmp(sig, "..") == 0) {
-        return false;
-    }
-    return true;
-}
-
-static bool check_hypr_socket(const char *dir, const char *sock_name) {
-    struct sockaddr_un addr;
-    char path[sizeof(addr.sun_path)];
-    int n = snprintf(path, sizeof(path), "%s/%s", dir, sock_name);
-    if (n <= 0 || (size_t)n >= sizeof(path)) {
-        return false;
-    }
-    struct stat st;
-    if (lstat(path, &st) != 0) {
-        return false;
-    }
-    return S_ISSOCK(st.st_mode) && st.st_uid == getuid();
+    return tr_hypr_validate_sig(sig);
 }
 
 static bool resolve_hypr_dir(tr_input_hypr_t *h) {
@@ -93,87 +57,7 @@ static bool resolve_hypr_dir(tr_input_hypr_t *h) {
         return h->hypr_dir[0] != '\0';
     }
     h->probed_dir = true;
-    h->hypr_dir[0] = '\0';
-
-    const char *xdg = getenv("XDG_RUNTIME_DIR");
-    if (!xdg || xdg[0] != '/') {
-        return false;
-    }
-
-    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    if (sig && sig[0]) {
-        if (!tr_input_hypr_validate_sig(sig)) {
-            return false;
-        }
-        char cand[sizeof(h->hypr_dir)];
-        int n = snprintf(cand, sizeof(cand), "%s/hypr/%s", xdg, sig);
-        if (n > 0 && (size_t)n < sizeof(cand) &&
-            check_hypr_socket(cand, ".socket.sock") &&
-            check_hypr_socket(cand, ".socket2.sock")) {
-            snprintf(h->hypr_dir, sizeof(h->hypr_dir), "%s", cand);
-            return true;
-        }
-        return false;
-    }
-
-    char base[256];
-    int bn = snprintf(base, sizeof(base), "%s/hypr", xdg);
-    if (bn <= 0 || (size_t)bn >= sizeof(base)) {
-        return false;
-    }
-    DIR *d = opendir(base);
-    if (!d) {
-        return false;
-    }
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (!tr_input_hypr_validate_sig(ent->d_name)) {
-            continue;
-        }
-        char cand[sizeof(h->hypr_dir)];
-        int n = snprintf(cand, sizeof(cand), "%s/%s", base, ent->d_name);
-        if (n > 0 && (size_t)n < sizeof(cand) &&
-            check_hypr_socket(cand, ".socket.sock") &&
-            check_hypr_socket(cand, ".socket2.sock")) {
-            snprintf(h->hypr_dir, sizeof(h->hypr_dir), "%s", cand);
-            closedir(d);
-            return true;
-        }
-    }
-    closedir(d);
-    return false;
-}
-
-static int connect_unix_nonblock(const char *path) {
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(addr.sun_path)) {
-        return -1;
-    }
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
-
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
-        close(fd);
-        return -1;
-    }
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        close(fd);
-        return -1;
-    }
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        if (errno != EINPROGRESS) {
-            close(fd);
-            return -1;
-        }
-    }
-    return fd;
+    return tr_hypr_resolve_dir(h->hypr_dir, sizeof(h->hypr_dir), true);
 }
 
 void tr_input_hypr_init(tr_input_hypr_t *h) {
@@ -289,7 +173,7 @@ bool tr_input_hypr_query_active_group(tr_input_hypr_t *h, uint32_t *out_group) {
         return false;
     }
 
-    int fd = connect_unix_nonblock(path);
+    int fd = tr_hypr_connect_socket(path, true);
     if (fd < 0) {
         return false;
     }
@@ -384,7 +268,7 @@ void tr_input_hypr_open_events(tr_input_hypr_t *h) {
     if (pn <= 0 || (size_t)pn >= sizeof(path)) {
         return;
     }
-    h->event_fd = connect_unix_nonblock(path);
+    h->event_fd = tr_hypr_connect_socket(path, true);
     h->line_len = 0;
     h->line_discard = false;
 }

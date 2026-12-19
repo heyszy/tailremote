@@ -398,18 +398,23 @@ int tr_vaapi_import_dmabuf_via_vpp(tr_vaapi_ctx_t *enc, const tr_frame_t *frame)
     memset(&pp, 0, sizeof(pp));
     pp.surface                = src_surf;
     pp.surface_region         = &src_region;
-    pp.surface_color_standard = (va_fourcc == VA_FOURCC_NV12)
-        ? VAProcColorStandardBT709
-        : VAProcColorStandardSRGB;
+    pp.surface_color_standard = VAProcColorStandardBT709;
     pp.output_region          = &dst_region;
     pp.output_color_standard  = VAProcColorStandardBT709;
     pp.filter_flags           = VA_FILTER_SCALING_DEFAULT;
     pp.mirror_state           = frame->y_invert ? VA_MIRROR_VERTICAL : VA_MIRROR_NONE;
     pp.processing_mode        = VAProcPerformanceMode;
 
+    pp.input_color_properties.color_range              = (va_fourcc == VA_FOURCC_NV12)
+        ? VA_SOURCE_RANGE_REDUCED
+        : VA_SOURCE_RANGE_FULL;
+    pp.input_color_properties.colour_primaries         = 1; /* BT.709 */
+    pp.input_color_properties.transfer_characteristics = 13; /* sRGB */
+    pp.input_color_properties.matrix_coefficients      = (va_fourcc == VA_FOURCC_NV12) ? 1 : 0;
+
     pp.output_color_properties.color_range              = VA_SOURCE_RANGE_REDUCED;
     pp.output_color_properties.colour_primaries         = 1; /* BT.709 */
-    pp.output_color_properties.transfer_characteristics = 1; /* BT.709 */
+    pp.output_color_properties.transfer_characteristics = 13; /* sRGB */
     pp.output_color_properties.matrix_coefficients      = 1; /* BT.709 */
 
     VABufferID pp_buf = VA_INVALID_ID;

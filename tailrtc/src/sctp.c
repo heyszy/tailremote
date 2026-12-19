@@ -186,7 +186,7 @@ tailrtc_sctp_t *tailrtc_sctp_create(const tailrtc_sctp_config_t *cfg)
     sctp->cfg = *cfg;
     if (sctp->cfg.local_port == 0) sctp->cfg.local_port = 5000u;
     if (sctp->cfg.remote_port == 0) sctp->cfg.remote_port = 5000u;
-    sctp->state = SCTP_STATE_CLOSED;
+    sctp->state = sctp->cfg.is_client ? SCTP_STATE_CLOSED : SCTP_STATE_LISTEN;
     sctp->peer_a_rwnd = SCTP_DEFAULT_RWND;
     sctp->cwnd = 65536u;
     sctp->ssthresh = SCTP_DEFAULT_RWND;
@@ -309,6 +309,9 @@ int tailrtc_sctp_feed_packet(tailrtc_sctp_t *sctp, const uint8_t *pkt, size_t le
                 }
             }
         } else if (ctype == SCTP_CHUNK_COOKIE_ECHO) {
+            if (sctp->state == SCTP_STATE_CLOSED) {
+                return -4;
+            }
             if (rx_vtag != sctp->local_vtag || body_len != SCTP_COOKIE_SIZE) {
                 return -4;
             }

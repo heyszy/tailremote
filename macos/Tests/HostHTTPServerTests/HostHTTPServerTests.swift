@@ -61,7 +61,7 @@ final class HostHTTPServerTests: XCTestCase {
             }
         }, downloadLookup: { token in
             token == "known" ? (download, "文件 café.png") : nil
-        })
+        }, tailscaleProxyVerifier: { _, _, _ in true })
         let instance = server!
         task = Task { try await instance.run() }
         try await instance.waitUntilListening()
@@ -82,6 +82,10 @@ final class HostHTTPServerTests: XCTestCase {
         var fields = headers
         if !fields.keys.contains(where: { $0.lowercased() == "host" }) {
             fields["Host"] = "127.0.0.1:\(targetPort ?? port)"
+        }
+        if !fields.keys.contains(where: { $0.lowercased() == "x-forwarded-for" || $0.lowercased() == "x-tailremote-local" }),
+           fields.first(where: { $0.key.lowercased() == "host" })?.value == "127.0.0.1:\(targetPort ?? port)" {
+            fields[LocalKeyStore.headerName] = server.localKey
         }
         if !fields.keys.contains(where: { $0.lowercased() == "content-length" }) {
             fields["Content-Length"] = String(body.count)
@@ -128,20 +132,28 @@ final class HostHTTPServerTests: XCTestCase {
         body: (HostHTTPServer, UInt16) async throws -> Void
     ) async throws {
         let directory = uploads!
+        let transfer = await MainActor.run { PlatformTransfer() }
         let instance = HostHTTPServer(
             webRoot: root.appendingPathComponent("Web"),
             port: 0,
             handler: { _ in try .json(["ok": true]) },
-            createUpload: { name, _, _, _, _, _ in
+            createUpload: { name, destination, relPath, transferId, isDirectory, destinationPath in
                 try await HTTPFileIO.run {
-                    let url = directory.appendingPathComponent(name)
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
-                    return (url, try FileHandle(forWritingTo: url), name, nil)
+                    try transfer.createUploadFileWithLease(
+                        filename: name,
+                        destination: destination,
+                        relativePath: relPath,
+                        transferId: transferId,
+                        isDirectory: isDirectory,
+                        destinationPath: destinationPath,
+                        baseDirectoryOverride: destination == "folder" ? nil : directory
+                    )
                 }
             },
             downloadLookup: downloadLookup,
             appleTouchIconProvider: appleTouchIconProvider,
-            pacer: pacer
+            pacer: pacer,
+            localKey: server.localKey
         )
         let serverTask = Task { try await instance.run() }
         do {
@@ -162,7 +174,8 @@ final class HostHTTPServerTests: XCTestCase {
 
     func testFragmentedHeadersAndSequentialKeepAlive() throws {
         let client = try TCPClient(port: port)
-        let bytes = Array("GET / HTTP/1.1\r\nhost: \(authority)\r\n\r\n".utf8)
+        let localHdr = "\(LocalKeyStore.headerName): \(server.localKey)\r\n"
+        let bytes = Array("GET / HTTP/1.1\r\nhost: \(authority)\r\n\(localHdr)\r\n".utf8)
         var offset = 0
         while offset < bytes.count {
             let size = min(offset % 3 + 1, bytes.count - offset)
@@ -174,24 +187,24 @@ final class HostHTTPServerTests: XCTestCase {
         XCTAssertEqual(first.status, 200)
         XCTAssertEqual(first.body, index)
         let body = Data("{\"hello\":\"keep alive\"}".utf8)
-        try client.write("POST /api/offer HTTP/1.1\r\nhost: \(authority)\r\norigin: \(origin)\r\ncontent-length: \(body.count)\r\n\r\n")
+        try client.write("POST /api/offer HTTP/1.1\r\nhost: \(authority)\r\norigin: \(origin)\r\n\(localHdr)content-length: \(body.count)\r\n\r\n")
         try client.write(body)
         let second = try client.response()
         XCTAssertEqual(second.status, 200)
         XCTAssertEqual(second.json["sha256"] as? String, digest(body))
-        try client.write("HEAD /style.css HTTP/1.1\r\nHost: \(authority)\r\n\r\n")
+        try client.write("HEAD /style.css HTTP/1.1\r\nHost: \(authority)\r\n\(localHdr)\r\n")
         let third = try client.response(head: true)
         XCTAssertEqual(third.status, 200)
         XCTAssertTrue(third.body.isEmpty)
         // Another response proves HEAD left no payload bytes in the stream.
-        try client.write("GET /app.js HTTP/1.1\r\nHost: \(authority)\r\n\r\n")
+        try client.write("GET /app.js HTTP/1.1\r\nHost: \(authority)\r\n\(localHdr)\r\n")
         XCTAssertEqual(try client.response().body, Data("fixture:app.js".utf8))
     }
 
     func testExpectContinueCurlStyleUpload() throws {
         let client = try TCPClient(port: port)
         let body = payload(64 * 1024)
-        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nX-Filename: expect.bin\r\nContent-Length: \(body.count)\r\nExpect: 100-continue\r\n\r\n")
+        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: expect.bin\r\nContent-Length: \(body.count)\r\nExpect: 100-continue\r\n\r\n")
         XCTAssertTrue(client.readable(milliseconds: 500), "server must send Continue before the client sends its body")
         XCTAssertEqual(try client.response().status, 100)
         try client.write(body)
@@ -205,7 +218,7 @@ final class HostHTTPServerTests: XCTestCase {
         for chunks in [[Data("hello".utf8)], [Data("one".utf8), Data("two".utf8), Data("three".utf8)], []] {
             let client = try TCPClient(port: port)
             let name = "chunk-\(chunks.count).bin"
-            try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nX-Filename: \(name)\r\nTransfer-Encoding: chunked\r\n\r\n")
+            try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: \(name)\r\nTransfer-Encoding: chunked\r\n\r\n")
             for chunk in chunks {
                 try client.write("\(String(chunk.count, radix: 16))\r\n")
                 try client.write(chunk)
@@ -222,7 +235,7 @@ final class HostHTTPServerTests: XCTestCase {
 
     func testMalformedChunkRemovesPartialFileAndServerStaysHealthy() throws {
         let client = try TCPClient(port: port)
-        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nX-Filename: malformed.bin\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\ninvalid\r\n")
+        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: malformed.bin\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\ninvalid\r\n")
         let response = try client.response()
         XCTAssertEqual(response.status, 400)
         XCTAssertNotNil(response.json["error"])
@@ -250,8 +263,11 @@ final class HostHTTPServerTests: XCTestCase {
         var upload = URLRequest(url: URL(string: "\(origin)/api/files/upload")!)
         upload.httpMethod = "POST"
         upload.setValue(origin, forHTTPHeaderField: "Origin")
+        upload.setValue(server.localKey, forHTTPHeaderField: LocalKeyStore.headerName)
         upload.setValue("large.bin", forHTTPHeaderField: "x-filename")
-        let session = URLSession(configuration: .ephemeral)
+        let dlConfig = URLSessionConfiguration.ephemeral
+        dlConfig.httpAdditionalHeaders = [LocalKeyStore.headerName: server.localKey]
+        let session = URLSession(configuration: dlConfig)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.upload(for: upload, fromFile: source)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
@@ -263,7 +279,7 @@ final class HostHTTPServerTests: XCTestCase {
     func testLargeChunkedStreamingUpload() throws {
         let body = payload(8 * 1024 * 1024 + 37)
         let client = try TCPClient(port: port)
-        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nX-Filename: large-chunked.bin\r\nTransfer-Encoding: chunked\r\n\r\n")
+        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: large-chunked.bin\r\nTransfer-Encoding: chunked\r\n\r\n")
         for start in stride(from: 0, to: body.count, by: 65536) {
             let chunk = body.subdata(in: start..<min(start + 65536, body.count))
             try client.write("\(String(chunk.count, radix: 16))\r\n")
@@ -282,7 +298,7 @@ final class HostHTTPServerTests: XCTestCase {
             let client = try TCPClient(port: port)
             let name = "interrupted-\(reset).bin"
             let file = uploads.appendingPathComponent(name)
-            try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nX-Filename: \(name)\r\nContent-Length: 8388608\r\n\r\n")
+            try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: \(name)\r\nContent-Length: 8388608\r\n\r\n")
             try client.write(payload(64 * 1024))
             for _ in 0..<100 {
                 let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
@@ -304,7 +320,9 @@ final class HostHTTPServerTests: XCTestCase {
     func testLargeDownloadDigestUTF8DispositionAndUnknownToken() async throws {
         let body = payload(8 * 1024 * 1024 + 97)
         try body.write(to: root.appendingPathComponent("download.bin"))
-        let session = URLSession(configuration: .ephemeral)
+        let dlConfig = URLSessionConfiguration.ephemeral
+        dlConfig.httpAdditionalHeaders = [LocalKeyStore.headerName: server.localKey]
+        let session = URLSession(configuration: dlConfig)
         defer { session.invalidateAndCancel() }
         let (file, response) = try await session.download(from: URL(string: "\(origin)/api/files/download?token=known")!)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -323,7 +341,7 @@ final class HostHTTPServerTests: XCTestCase {
         let path = root.appendingPathComponent("download.bin").path
         XCTAssertEqual(mkfifo(path, 0o600), 0)
         let client = try TCPClient(port: port)
-        try client.write("GET /api/files/download?token=known HTTP/1.1\r\nHost: \(authority)\r\n\r\n")
+        try client.write("GET /api/files/download?token=known HTTP/1.1\r\nHost: \(authority)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\n\r\n")
         if !client.readable(milliseconds: 2000) {
             XCTFail("Download waited for a FIFO writer")
             // Release a blocked reader so teardown can stop the server on failure.
@@ -360,6 +378,79 @@ final class HostHTTPServerTests: XCTestCase {
         let client = try TCPClient(port: port)
         try client.write("GET / HTTP/1.1\r\n\r\n")
         XCTAssertEqual(try client.response().status, 403)
+    }
+
+    func testLoopbackTailscaleProxyPeerVerificationRejectsLocalProcessAndAcceptsVerifiedProxy() async throws {
+        let webRoot = root.appendingPathComponent("Web")
+        let strictServer = HostHTTPServer(
+            webRoot: webRoot, port: 0,
+            handler: { try .json(["path": $0.path, "local": $0.local, "clientIP": $0.clientIP ?? ""]) },
+            createUpload: { _, _, _, _, _, _ in throw SocketFailure("unused") },
+            downloadLookup: { _ in nil }
+        )
+        let strictTask = Task { try await strictServer.run() }
+        defer { strictTask.cancel() }
+        try await strictServer.waitUntilListening()
+        let strictBoundPort = await strictServer.listeningPort
+        let strictPort = try XCTUnwrap(strictBoundPort)
+        await strictServer.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
+
+        let forgedGet = try request("/api/state", headers: [
+            "Host": "host.tailnet.test:7443",
+            "X-Forwarded-For": "100.64.0.9"
+        ], on: strictPort)
+        XCTAssertEqual(forgedGet.status, 403)
+
+        let forgedPost = try request("/api/offer", method: "POST", headers: [
+            "Host": "host.tailnet.test:7443",
+            "X-Forwarded-For": "100.64.0.9",
+            "Origin": "https://host.tailnet.test:7443"
+        ], on: strictPort)
+        XCTAssertEqual(forgedPost.status, 403)
+
+        let directLocal = try request("/api/state", headers: [LocalKeyStore.headerName: strictServer.localKey], on: strictPort)
+        XCTAssertEqual(directLocal.status, 200)
+        XCTAssertEqual(directLocal.json["local"] as? Bool, true)
+
+        await strictServer.stop()
+        _ = await strictTask.result
+
+        let lock = NSLock()
+        var observed: (String, UInt16, UInt16)?
+        let verifiedServer = HostHTTPServer(
+            webRoot: webRoot, port: 0,
+            handler: { try .json(["path": $0.path, "local": $0.local, "clientIP": $0.clientIP ?? ""]) },
+            createUpload: { _, _, _, _, _, _ in throw SocketFailure("unused") },
+            downloadLookup: { _ in nil },
+            tailscaleProxyVerifier: { clientIP, clientPort, serverPort in
+                lock.lock(); observed = (clientIP, clientPort, serverPort); lock.unlock()
+                return true
+            }
+        )
+        let verifiedTask = Task { try await verifiedServer.run() }
+        defer { verifiedTask.cancel() }
+        try await verifiedServer.waitUntilListening()
+        let verifiedBoundPort = await verifiedServer.listeningPort
+        let verifiedPort = try XCTUnwrap(verifiedBoundPort)
+        await verifiedServer.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
+
+        let ok = try request("/api/state", headers: [
+            "Host": "host.tailnet.test:7443",
+            "X-Forwarded-For": "100.64.0.9"
+        ], on: verifiedPort)
+        XCTAssertEqual(ok.status, 200)
+        XCTAssertEqual(ok.json["local"] as? Bool, false)
+        XCTAssertEqual(ok.json["clientIP"] as? String, "100.64.0.9")
+
+        lock.lock()
+        let captured = observed
+        lock.unlock()
+        XCTAssertEqual(captured?.0, "127.0.0.1")
+        XCTAssertGreaterThan(captured?.1 ?? 0, 0)
+        XCTAssertEqual(captured?.2, verifiedPort)
+
+        await verifiedServer.stop()
+        _ = await verifiedTask.result
     }
 
     func testDirectCookieBootstrapAuthenticationAndSpoofedForwarding() async throws {
@@ -436,7 +527,8 @@ final class HostHTTPServerTests: XCTestCase {
         func post(_ path: String, port: UInt16, chunks: [String], ending: String = "0\r\n\r\n") throws -> WireResponse {
             let client = try TCPClient(port: port)
             let host = "127.0.0.1:\(port)"
-            try client.write("POST \(path) HTTP/1.1\r\nHost: \(host)\r\nOrigin: http://\(host)\r\nTransfer-Encoding: chunked\r\n\r\n")
+            let extra = port == self.port ? "\(LocalKeyStore.headerName): \(server.localKey)\r\n" : ""
+            try client.write("POST \(path) HTTP/1.1\r\nHost: \(host)\r\nOrigin: http://\(host)\r\n\(extra)Transfer-Encoding: chunked\r\n\r\n")
             for chunk in chunks {
                 try client.write("\(String(chunk.utf8.count, radix: 16))\r\n\(chunk)\r\n")
             }
@@ -521,7 +613,7 @@ final class HostHTTPServerTests: XCTestCase {
         ]
         for fields in invalid {
             let client = try TCPClient(port: port)
-            try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nX-Filename: sentinel.bin\r\n\(fields)\r\n\r\nGET /api/status HTTP/1.1\r\nHost: \(authority)\r\n\r\n")
+            try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: sentinel.bin\r\n\(fields)\r\n\r\nGET /api/status HTTP/1.1\r\nHost: \(authority)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\n\r\n")
             let response = try client.response()
             XCTAssertEqual(response.status, 400, fields)
             XCTAssertEqual(response.headers["connection"], "close")
@@ -533,7 +625,8 @@ final class HostHTTPServerTests: XCTestCase {
 
     func testCoalescedKeepAliveAndRejectedPostClosesWithUnreadBody() throws {
         let client = try TCPClient(port: port)
-        try client.write("GET /app.js HTTP/1.1\r\nHost: \(authority)\r\n\r\nPOST /api/offer HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nContent-Length: 3\r\n\r\nabcGET /api/status HTTP/1.1\r\nHost: \(authority)\r\nConnection: close\r\n\r\n")
+        let localHdr = "\(LocalKeyStore.headerName): \(server.localKey)\r\n"
+        try client.write("GET /app.js HTTP/1.1\r\nHost: \(authority)\r\n\(localHdr)\r\nPOST /api/offer HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(localHdr)Content-Length: 3\r\n\r\nabcGET /api/status HTTP/1.1\r\nHost: \(authority)\r\n\(localHdr)Connection: close\r\n\r\n")
         XCTAssertEqual(try client.response().body, Data("fixture:app.js".utf8))
         XCTAssertEqual(try client.response().json["size"] as? Int, 3)
         XCTAssertEqual(try client.response().json["path"] as? String, "/api/status")
@@ -563,7 +656,7 @@ final class HostHTTPServerTests: XCTestCase {
     func testChunkedPrematureEOFCleansPartialFile() async throws {
         let client = try TCPClient(port: port)
         let file = uploads.appendingPathComponent("unterminated.bin")
-        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\nX-Filename: unterminated.bin\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n")
+        try client.write("POST /api/files/upload HTTP/1.1\r\nHost: \(authority)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: unterminated.bin\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n")
         try client.write(payload(65536))
         try client.write("\r\n")
         for _ in 0..<100 {
@@ -612,7 +705,7 @@ final class HostHTTPServerTests: XCTestCase {
             }
         }
         let client = try TCPClient(port: port)
-        try client.write("GET /api/files/download?token=known HTTP/1.1\r\nHost: \(authority)\r\n\r\n")
+        try client.write("GET /api/files/download?token=known HTTP/1.1\r\nHost: \(authority)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\n\r\n")
         XCTAssertTrue(client.readable(milliseconds: 1000))
         XCTAssertEqual(try client.response(head: true).status, 200)
         for _ in 0..<100 {
@@ -638,6 +731,7 @@ final class HostHTTPServerTests: XCTestCase {
         let directory = uploads!
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpMaximumConnectionsPerHost = 20
+        configuration.httpAdditionalHeaders = [LocalKeyStore.headerName: server.localKey]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         try await withThrowingTaskGroup(of: Void.self) { group in

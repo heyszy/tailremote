@@ -814,8 +814,19 @@ static void run_m3_audio_renegotiation_and_dc_scenario(void)
     } while (tailrtc_now_ms() < deadline);
     CHECK(st.audio_packets_sent == 2u && st.audio_bytes_sent > 0u);
 
-    /* Part C: Renegotiate offer to DISABLE audio -> verify audio_enabled clears & packets drop */
-    CHECK(tailrtc_renegotiate_offer(rtc, offer_sdp, host_ips, 1, answer_sdp, sizeof(answer_sdp)) == 0);
+    /* Part C: Renegotiate offer to DISABLE audio (a=inactive audio m-section) -> verify audio_enabled clears & packets drop */
+    char inactive_audio_offer[2560];
+    snprintf(inactive_audio_offer, sizeof(inactive_audio_offer),
+             "%s"
+             "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+             "c=IN IP4 0.0.0.0\r\n"
+             "a=mid:2\r\n"
+             "a=inactive\r\n"
+             "a=rtcp-mux\r\n"
+             "a=rtpmap:111 opus/48000/2\r\n",
+             offer_sdp);
+    CHECK(tailrtc_renegotiate_offer(rtc, inactive_audio_offer, host_ips, 1, answer_sdp, sizeof(answer_sdp)) == 0);
+    CHECK(strstr(answer_sdp, "a=inactive\r\n") != NULL);
     tailrtc_get_stats(rtc, &st);
     CHECK(st.audio_enabled == 0);
     CHECK(st.audio_stereo == 0);

@@ -284,7 +284,7 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
     local_snap = _read_local_os_clipboard() if local_host else None
     if not local_host or local_snap is None:
         return CheckResult(
-            "6. Clipboard",
+            "7. Clipboard",
             True,
             "local host required for lossless clipboard check",
             skipped=True,
@@ -293,7 +293,7 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
     unsupported = local_snap.get("unsupported_formats") or []
     if unsupported:
         return CheckResult(
-            "6. Clipboard",
+            "7. Clipboard",
             True,
             f"unsupported host clipboard formats ({', '.join(unsupported[:3])})",
             skipped=True,
@@ -530,7 +530,7 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
             f"png={'ok' if png_ok else 'fail'}, "
             f"preserve={'ok' if preserve_ok else 'fail'}"
         )
-        check_result = CheckResult("6. Clipboard", c6_ok, c6_detail)
+        check_result = CheckResult("7. Clipboard", c6_ok, c6_detail)
     finally:
         restore_ok = _restore_local_os_clipboard(local_snap)
         if not restore_ok:

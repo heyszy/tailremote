@@ -157,7 +157,8 @@ static uint32_t compute_mods_depressed(const struct tr_input *in, uint8_t hint_m
         m |= TR_XKB_MOD_SHIFT;
     }
     if (tr_input_key_bitset_get(in->pressed_keys, TR_KEY_LEFTCTRL) ||
-        tr_input_key_bitset_get(in->pressed_keys, TR_KEY_RIGHTCTRL)) {
+        tr_input_key_bitset_get(in->pressed_keys, TR_KEY_RIGHTCTRL) ||
+        in->magnify_synth_ctrl) {
         m |= TR_XKB_MOD_CTRL;
     }
     if (tr_input_key_bitset_get(in->pressed_keys, TR_KEY_LEFTALT) ||
@@ -319,6 +320,50 @@ int tr_input_upload_xkb_keymap(struct tr_input *in) {
     return 0;
 }
 
+bool tr_input_set_magnify_ctrl_locked(struct tr_input *in, bool active) {
+    if (!in) {
+        return false;
+    }
+    if (!in->vkbd || !in->display) {
+        if (!active) {
+            in->magnify_synth_ctrl = false;
+        }
+        return false;
+    }
+    const bool phys_ctrl = tr_input_key_bitset_get(in->pressed_keys, TR_KEY_LEFTCTRL);
+    if (active) {
+        if (in->magnify_synth_ctrl || phys_ctrl) {
+            return false;
+        }
+        in->magnify_synth_ctrl = true;
+    } else {
+        if (!in->magnify_synth_ctrl) {
+            return false;
+        }
+        in->magnify_synth_ctrl = false;
+        if (phys_ctrl) {
+            return false;
+        }
+    }
+
+    const uint32_t ts = tr_input_now_ms();
+    zwp_virtual_keyboard_v1_key(
+        in->vkbd,
+        ts,
+        TR_KEY_LEFTCTRL,
+        active ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (in->xkb.state) {
+        uint32_t dep = 0u, lat = 0u, lock = 0u, grp = 0u;
+        tr_xkb_update_key(&in->xkb, TR_KEY_LEFTCTRL, active);
+        tr_xkb_serialize(&in->xkb, in->pressed_keys, 0u, false, &dep, &lat, &lock, &grp);
+        tr_input_push_modifiers_locked(in, dep, lat, lock, grp, false);
+    } else {
+        const uint32_t new_dep = compute_mods_depressed(in, 0u, TR_KEY_LEFTCTRL, active);
+        tr_input_push_modifiers_locked(in, new_dep, 0u, in->mods_locked, in->active_group, true);
+    }
+    return true;
+}
+
 void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods) {
     if (!in || !dom_code) {
         return;
@@ -333,7 +378,11 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
     tr_input_sync_events_locked(in, false, true);
     if (in->vkbd && in->display) {
         const uint32_t ts = tr_input_now_ms();
-        const bool was_down = tr_input_key_bitset_get(in->pressed_keys, keycode);
+        const bool was_down = tr_input_key_bitset_get(in->pressed_keys, keycode) ||
+                              (keycode == TR_KEY_LEFTCTRL && in->magnify_synth_ctrl);
+        if (down && keycode == TR_KEY_LEFTCTRL && in->magnify_synth_ctrl) {
+            in->magnify_synth_ctrl = false;
+        }
         tr_input_key_bitset_set(in->pressed_keys, keycode, down);
         const bool is_mod = is_modifier_keycode(keycode);
 

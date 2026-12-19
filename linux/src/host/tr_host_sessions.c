@@ -64,6 +64,9 @@ void tr_host_handle_control_state(tr_host_t *host, tailhttp_conn_t *conn,
         need_wake = tr_host_update_idle_state_locked(host);
     }
     pthread_mutex_unlock(&host->mu);
+    if (close_count > 0) {
+        tr_host_sync_sleep_inhibit(host);
+    }
     for (int i = 0; i < close_count; ++i) {
         tr_host_teardown_session_resources(to_close[i]);
     }
@@ -118,6 +121,7 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         tr_host_refresh_idle_inhibit_locked(host);
         need_wake = tr_host_update_idle_state_locked(host);
         pthread_mutex_unlock(&host->mu);
+        tr_host_sync_sleep_inhibit(host);
         tr_host_teardown_session_resources(s);
         if (need_wake) tr_host_wake_reaper(host);
         tailhttp_send_json(conn, 200, "{}", 2, NULL);
@@ -140,21 +144,44 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tr_tailscale_peer_network_path(&host->ts, s->owner, npath, sizeof(npath));
         }
 
+        char backend[sizeof(s->backend)];
+        char last_error[sizeof(s->last_error)];
+        uint32_t frame_width = 0;
+        uint32_t frame_height = 0;
+        uint32_t target_bitrate_bps = 0;
+        uint32_t max_bitrate_bps = 0;
+        int capture_fps = 0;
+        double total_encode_sec = 0.0;
+        const bool software = atomic_load(&s->software_encoder);
+
+        pthread_mutex_lock(&s->media_mu);
+        memcpy(backend, s->backend, sizeof(backend));
+        backend[sizeof(backend) - 1] = '\0';
+        frame_width = s->encoded_width;
+        frame_height = s->encoded_height;
+        target_bitrate_bps = s->target_bitrate_bps;
+        max_bitrate_bps = s->max_bitrate_bps;
+        capture_fps = tr_host_session_fps(s);
+        total_encode_sec = s->total_encode_sec;
+        memcpy(last_error, s->last_error, sizeof(last_error));
+        last_error[sizeof(last_error) - 1] = '\0';
+        pthread_mutex_unlock(&s->media_mu);
+
         tr_jb_t jb;
         tr_jb_init(&jb, 512);
         tr_jb_obj_begin(&jb);
-        tr_jb_kv_str(&jb, "encoderImplementation", s->backend[0] ? s->backend : (atomic_load(&s->software_encoder) ? "x264" : "vaapi"));
+        tr_jb_kv_str(&jb, "encoderImplementation", backend[0] ? backend : (software ? "x264" : "vaapi"));
         tr_jb_kv_bool(&jb, "powerEfficientEncoder",
-                      s->backend[0] ? strncmp(s->backend, "x264", 4) != 0 : !atomic_load(&s->software_encoder));
+                      backend[0] ? strncmp(backend, "x264", 4) != 0 : !software);
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
-        tr_jb_kv_uint(&jb, "frameWidth", s->encoded_width);
-        tr_jb_kv_uint(&jb, "frameHeight", s->encoded_height);
+        tr_jb_kv_uint(&jb, "frameWidth", frame_width);
+        tr_jb_kv_uint(&jb, "frameHeight", frame_height);
         tr_jb_kv_uint(&jb, "targetBitrate",
-                      rstats.target_bitrate_bps ? rstats.target_bitrate_bps : s->target_bitrate_bps);
-        tr_jb_kv_uint(&jb, "maxBitrate", s->max_bitrate_bps);
-        tr_jb_kv_int(&jb, "captureFps", tr_host_session_fps(s));
-        tr_jb_kv_double(&jb, "totalEncodeTime", s->total_encode_sec);
-        tr_jb_kv_str(&jb, "error", s->last_error);
+                      rstats.target_bitrate_bps ? rstats.target_bitrate_bps : target_bitrate_bps);
+        tr_jb_kv_uint(&jb, "maxBitrate", max_bitrate_bps);
+        tr_jb_kv_int(&jb, "captureFps", capture_fps);
+        tr_jb_kv_double(&jb, "totalEncodeTime", total_encode_sec);
+        tr_jb_kv_str(&jb, "error", last_error);
         if (npath[0]) tr_jb_kv_str(&jb, "networkPath", npath);
         tr_jb_obj_end(&jb);
         pthread_mutex_unlock(&host->mu);
@@ -223,25 +250,35 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 404, "Session closed", NULL, false);
             return;
         }
-        int new_fps = s->fps;
+        int new_fps = 0;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
-        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) tr_host_set_session_fps(s, new_fps);
-        if (tr_jv_bool(tr_jv_get(body, "updateBitrate"), false)) {
-            uint32_t cap = s->max_bitrate_bps;
-            if (tr_host_parse_bitrate_limit(body, &cap)) {
-                s->max_bitrate_bps = cap;
-                if (s->rtc) tailrtc_set_bitrate_limits(s->rtc, 300000u, cap);
-                pthread_mutex_lock(&s->media_mu);
-                if (s->enc) tr_encoder_set_bitrate(s->enc, cap);
-                pthread_mutex_unlock(&s->media_mu);
-            }
-        }
+        bool has_fps = fv && tr_host_parse_valid_fps(fv, &new_fps);
+
+        uint32_t new_cap = 0;
+        bool has_bitrate = tr_jv_bool(tr_jv_get(body, "updateBitrate"), false) &&
+                           tr_host_parse_bitrate_limit(body, &new_cap);
+
         const tr_jv_t *sc = tr_jv_get(body, "showCursor");
-        if (tr_jv_is_bool(sc)) {
-            s->show_cursor = tr_jv_bool(sc, s->show_cursor);
+        bool has_cursor = tr_jv_is_bool(sc);
+
+        if (has_fps || has_bitrate || has_cursor) {
             pthread_mutex_lock(&s->media_mu);
-            if (s->cap) tr_capture_set_show_cursor(s->cap, s->show_cursor);
+            if (has_fps) s->fps = new_fps;
+            if (has_bitrate) {
+                s->max_bitrate_bps = new_cap;
+                if (s->target_bitrate_bps > new_cap) {
+                    s->target_bitrate_bps = new_cap;
+                    if (s->enc) tr_encoder_set_bitrate(s->enc, new_cap);
+                }
+            }
+            if (has_cursor) {
+                s->show_cursor = tr_jv_bool(sc, s->show_cursor);
+                if (s->cap) tr_capture_set_show_cursor(s->cap, s->show_cursor);
+            }
             pthread_mutex_unlock(&s->media_mu);
+        }
+        if (has_bitrate && s->rtc) {
+            tailrtc_set_bitrate_limits(s->rtc, 300000u, new_cap);
         }
         pthread_mutex_unlock(&host->mu);
         tr_json_free(body);
@@ -271,10 +308,11 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 404, "Session closed", NULL, false);
             return;
         }
-        int new_fps = s->fps;
+        int new_fps = 0;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
-        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) tr_host_set_session_fps(s, new_fps);
+        bool has_fps = fv && tr_host_parse_valid_fps(fv, &new_fps);
         pthread_mutex_lock(&s->media_mu);
+        if (has_fps) s->fps = new_fps;
         tr_capture_t *old_cap = s->cap;
         s->cap = NULL;
         pthread_mutex_unlock(&s->media_mu);
@@ -329,7 +367,7 @@ static bool is_virtual_display_id(tr_host_t *host, const char *id) {
     if (!id || !id[0]) return false;
     if (strcmp(id, "virtual") == 0 || strcmp(id, "TAILREMOTE") == 0) return true;
     pthread_mutex_lock(&host->mu);
-    bool match_headless = host->headless_name[0] && strcmp(id, host->headless_name) == 0;
+    bool match_headless = host->vdisp.name[0] && strcmp(id, host->vdisp.name) == 0;
     pthread_mutex_unlock(&host->mu);
     if (match_headless) return true;
 
@@ -378,6 +416,38 @@ static void send_virtual_display_response(tailhttp_conn_t *conn, const char *out
     free(json);
 }
 
+static void apply_virtual_display_request(tr_host_t *host, tailhttp_conn_t *conn,
+                                          int pw, int ph, float scale,
+                                          int err_status, const char *err_msg) {
+    char out_name[64] = {0};
+    bool created = false;
+    pthread_mutex_lock(&host->vdisp_mu);
+    if (tr_capture_ensure_headless(pw, ph, 60, scale, out_name, sizeof(out_name), &created) != 0) {
+        pthread_mutex_unlock(&host->vdisp_mu);
+        tailhttp_send_error(conn, err_status, err_msg, NULL, false);
+        return;
+    }
+    pthread_mutex_lock(&host->mu);
+    bool has_session_on_display = false;
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (s && strcmp(s->display_id, out_name) == 0) {
+            has_session_on_display = true;
+            if (s->input) {
+                tr_input_set_output(s->input, s->display_id);
+            }
+        }
+    }
+    tr_vdisp_record_api(&host->vdisp, out_name, created, has_session_on_display,
+                        tr_host_now_ms(), TR_VDISP_CREATE_LEASE_MS);
+    bool need_wake = tr_host_update_idle_state_locked(host);
+    pthread_mutex_unlock(&host->mu);
+    pthread_mutex_unlock(&host->vdisp_mu);
+    if (need_wake) tr_host_wake_reaper(host);
+
+    send_virtual_display_response(conn, out_name, pw, ph, scale);
+}
+
 void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/displays") == 0) {
         tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
@@ -394,51 +464,30 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
         float scale = 1.0f;
         compute_virtual_pixels(w, h, hidpi, &pw, &ph, &scale);
 
-        char out_name[64] = {0};
-        pthread_mutex_lock(&host->vdisp_mu);
-        int ensure_rc = tr_capture_ensure_headless(pw, ph, 60, scale, out_name, sizeof(out_name));
-        if (ensure_rc != 0) {
-            pthread_mutex_unlock(&host->vdisp_mu);
-            tailhttp_send_error(conn, 500, "Could not create headless virtual display.", NULL, false);
-            return;
-        }
-        pthread_mutex_lock(&host->mu);
-        snprintf(host->headless_name, sizeof(host->headless_name), "%s", out_name);
-        host->dynamic_headless = true;
-        host->vdisp_lease_until_ms = tr_host_now_ms() + TR_VDISP_CREATE_LEASE_MS;
-        for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
-            tr_session_t *s = host->sessions[i];
-            if (s && s->input && strcmp(s->display_id, out_name) == 0) {
-                tr_input_set_output(s->input, s->display_id);
-            }
-        }
-        bool need_wake = tr_host_update_idle_state_locked(host);
-        pthread_mutex_unlock(&host->mu);
-        pthread_mutex_unlock(&host->vdisp_mu);
-        if (need_wake) tr_host_wake_reaper(host);
-
-        send_virtual_display_response(conn, out_name, pw, ph, scale);
+        apply_virtual_display_request(host, conn, pw, ph, scale,
+                                      500, "Could not create headless virtual display.");
         return;
     }
 
     if (strcmp(req->method, "DELETE") == 0 && strncmp(req->path, "/api/displays/", 14) == 0) {
         const char *id = req->path + 14;
+        if (!id[0] || strchr(id, '/') != NULL) {
+            tailhttp_send_error(conn, 404, "Virtual display not found.", NULL, false);
+            return;
+        }
         pthread_mutex_lock(&host->vdisp_mu);
+        if (!is_virtual_display_id(host, id)) {
+            pthread_mutex_unlock(&host->vdisp_mu);
+            tailhttp_send_error(conn, 404, "Virtual display not found.", NULL, false);
+            return;
+        }
         if (tr_capture_remove_headless(id) != 0) {
             pthread_mutex_unlock(&host->vdisp_mu);
             tailhttp_send_error(conn, 404, "Virtual display not found.", NULL, false);
             return;
         }
         pthread_mutex_lock(&host->mu);
-        if (host->headless_name[0] &&
-            (strcmp(host->headless_name, id) == 0 ||
-             strcmp(id, "virtual") == 0 ||
-             strcmp(id, "TAILREMOTE") == 0)) {
-            host->headless_name[0] = '\0';
-            host->dynamic_headless = false;
-            host->idle_since_ms = 0;
-            host->vdisp_lease_until_ms = 0;
-        }
+        tr_vdisp_clear_if_matches(&host->vdisp, id);
         pthread_mutex_unlock(&host->mu);
         pthread_mutex_unlock(&host->vdisp_mu);
         tailhttp_send_json(conn, 200, "{}", 2, NULL);
@@ -478,29 +527,8 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
             float scale = 1.0f;
             compute_virtual_pixels(w, h, hidpi, &pw, &ph, &scale);
 
-            char out_name[64] = {0};
-            pthread_mutex_lock(&host->vdisp_mu);
-            if (tr_capture_ensure_headless(pw, ph, 60, scale, out_name, sizeof(out_name)) != 0) {
-                pthread_mutex_unlock(&host->vdisp_mu);
-                tailhttp_send_error(conn, 422, "Could not apply display mode.", NULL, false);
-                return;
-            }
-            pthread_mutex_lock(&host->mu);
-            snprintf(host->headless_name, sizeof(host->headless_name), "%s", out_name);
-            host->dynamic_headless = true;
-            host->vdisp_lease_until_ms = tr_host_now_ms() + TR_VDISP_CREATE_LEASE_MS;
-            for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
-                tr_session_t *s = host->sessions[i];
-                if (s && s->input && strcmp(s->display_id, out_name) == 0) {
-                    tr_input_set_output(s->input, s->display_id);
-                }
-            }
-            bool need_wake = tr_host_update_idle_state_locked(host);
-            pthread_mutex_unlock(&host->mu);
-            pthread_mutex_unlock(&host->vdisp_mu);
-            if (need_wake) tr_host_wake_reaper(host);
-
-            send_virtual_display_response(conn, out_name, pw, ph, scale);
+            apply_virtual_display_request(host, conn, pw, ph, scale,
+                                          422, "Could not apply display mode.");
             return;
         }
     }

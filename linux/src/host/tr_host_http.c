@@ -1,5 +1,6 @@
 #include "tr_host_internal.h"
 #include "tr_settings.h"
+#include "tr_tailscale_proxy_peer.h"
 
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -45,7 +46,10 @@ bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req, 
     uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
     char expected_host[64];
     snprintf(expected_host, sizeof(expected_host), "127.0.0.1:%u", (unsigned)bound_port);
-    return strcmp(host_hdr, expected_host) == 0;
+    if (strcmp(host_hdr, expected_host) != 0) return false;
+    const char *local_hdr = tailhttp_header(req, TR_LOCAL_KEY_HEADER);
+    if (!local_hdr || !local_hdr[0] || !host->local_key[0]) return false;
+    return tailhttp_const_time_eq(local_hdr, host->local_key);
 }
 
 static bool is_tailnet_ip(const char *ip) {
@@ -64,35 +68,19 @@ static bool is_tailnet_ip(const char *ip) {
     return false;
 }
 
-static void prune_global_auth_fails_locked(tr_host_t *host, uint64_t now) {
-    int keep = 0;
-    for (int i = 0; i < host->global_auth_fail_count; ++i) {
-        if (now - host->global_auth_fails[i] < TR_AUTH_WINDOW_MS) {
-            host->global_auth_fails[keep++] = host->global_auth_fails[i];
-        }
-    }
-    host->global_auth_fail_count = keep;
-}
-
 static int auth_rate_limit_retry_after(tr_host_t *host, const char *ip) {
     uint64_t now = tr_host_now_ms();
     int retry_after = 0;
     pthread_mutex_lock(&host->mu);
-    prune_global_auth_fails_locked(host, now);
-    if (host->global_auth_fail_count >= TR_AUTH_MAX_FAILS) {
-        uint64_t elapsed = now - host->global_auth_fails[0];
-        uint64_t rem = (elapsed < TR_AUTH_WINDOW_MS) ? (TR_AUTH_WINDOW_MS - elapsed) : 1000ULL;
-        retry_after = (int)((rem + 999ULL) / 1000ULL);
-    }
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
         if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
             if (now - host->auth_fails[i].window_start_ms >= TR_AUTH_WINDOW_MS) {
+                host->auth_fails[i].ip[0] = '\0';
                 host->auth_fails[i].fails = 0;
             } else if (host->auth_fails[i].fails >= TR_AUTH_MAX_FAILS) {
                 uint64_t elapsed = now - host->auth_fails[i].window_start_ms;
                 uint64_t rem = (elapsed < TR_AUTH_WINDOW_MS) ? (TR_AUTH_WINDOW_MS - elapsed) : 1000ULL;
-                int peer_retry = (int)((rem + 999ULL) / 1000ULL);
-                if (peer_retry > retry_after) retry_after = peer_retry;
+                retry_after = (int)((rem + 999ULL) / 1000ULL);
             }
             break;
         }
@@ -117,19 +105,23 @@ static void auth_send_rate_limited(tailhttp_conn_t *conn, int retry_after, bool 
 static void auth_record_failure(tr_host_t *host, const char *ip) {
     uint64_t now = tr_host_now_ms();
     pthread_mutex_lock(&host->mu);
-    prune_global_auth_fails_locked(host, now);
-    if (host->global_auth_fail_count < (int)(sizeof(host->global_auth_fails) / sizeof(host->global_auth_fails[0]))) {
-        host->global_auth_fails[host->global_auth_fail_count++] = now;
-    }
     int slot = -1;
+    int oldest_slot = 0;
+    uint64_t oldest_ms = UINT64_MAX;
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
-        if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
+        auth_fail_entry_t *cur = &host->auth_fails[i];
+        if (cur->ip[0] && strcmp(cur->ip, ip) == 0) {
             slot = i;
             break;
         }
-        if (!host->auth_fails[i].ip[0] && slot < 0) slot = i;
+        if (!cur->ip[0] || now - cur->window_start_ms >= TR_AUTH_WINDOW_MS) {
+            if (slot < 0) slot = i;
+        } else if (cur->window_start_ms < oldest_ms) {
+            oldest_ms = cur->window_start_ms;
+            oldest_slot = i;
+        }
     }
-    if (slot < 0) slot = 0;
+    if (slot < 0) slot = oldest_slot;
     auth_fail_entry_t *e = &host->auth_fails[slot];
     if (strcmp(e->ip, ip) != 0 || now - e->window_start_ms >= TR_AUTH_WINDOW_MS) {
         snprintf(e->ip, sizeof(e->ip), "%s", ip);
@@ -143,7 +135,6 @@ static void auth_record_failure(tr_host_t *host, const char *ip) {
 
 static void auth_clear_failures(tr_host_t *host, const char *ip) {
     pthread_mutex_lock(&host->mu);
-    host->global_auth_fail_count = 0;
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
         if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
             host->auth_fails[i].ip[0] = '\0';
@@ -156,7 +147,6 @@ static void auth_clear_failures(tr_host_t *host, const char *ip) {
 
 static void auth_clear_all_failures_locked(tr_host_t *host) {
     memset(host->auth_fails, 0, sizeof(host->auth_fails));
-    host->global_auth_fail_count = 0;
 }
 
 static bool host_is_streaming(const tailhttp_req_t *req, void *userdata) {
@@ -302,6 +292,9 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
 
     pthread_mutex_unlock(&host->direct_ctrl_mu);
 
+    if (close_count > 0) {
+        tr_host_sync_sleep_inhibit(host);
+    }
     for (int i = 0; i < close_count; ++i) {
         tr_host_teardown_session_resources(to_close[i]);
     }
@@ -350,7 +343,10 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
                  (unsigned)bound_port);
     } else {
         char caller_ip[64] = {0};
-        if (!is_loopback_ip(req->peer_ip) || !extract_xff_last_ip(req, caller_ip, sizeof(caller_ip))) {
+        uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
+        if (!is_loopback_ip(req->peer_ip) ||
+            !tr_tailscale_is_trusted_loopback_proxy(req->peer_ip, req->peer_port, bound_port) ||
+            !extract_xff_last_ip(req, caller_ip, sizeof(caller_ip))) {
             tailhttp_send_error(conn, 403, "Private connection required.", NULL, false);
             return;
         }

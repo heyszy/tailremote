@@ -54,7 +54,7 @@ struct H264HighLevel {
 }
 
 final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
-    private let transport: any MediaTransportSession
+    private let transport: TailRTCSession
     private let queue = DispatchQueue(label: "TailRemote.capture", qos: .userInteractive)
     @MainActor private(set) var stream: SCStream?
     @MainActor private var config: SCStreamConfiguration?
@@ -63,6 +63,8 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var limits: CaptureLimits!
     private var maxSize: (width: Int, height: Int)?
     private var showCursor = false
+    private var queueWideGamut = false
+    private var queueColorTransition = false
     private(set) var displayID: CGDirectDisplayID = 0
     #if !TAILREMOTE_RELEASE_APP
     var trace: FrameTrace?
@@ -250,7 +252,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         timer.resume()
     }
 
-    init(transport: any MediaTransportSession) {
+    init(transport: TailRTCSession) {
         self.transport = transport
     }
 
@@ -273,18 +275,23 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: displayID)
+        let wideGamut = Self.isWideGamutDisplay(displayID)
         let config = SCStreamConfiguration()
         nativePixelSize = (pixelWidth, pixelHeight)
         applyFittedSize(to: config)
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.colorSpaceName = CGColorSpace.sRGB
+        config.colorSpaceName = wideGamut ? CGColorSpace.displayP3 : CGColorSpace.sRGB
         config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         config.minimumFrameInterval = Self.minimumFrameInterval(for: fps)
         config.queueDepth = 6
         config.showsCursor = showCursor
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         let streamID = ObjectIdentifier(stream)
-        queue.sync { self.activeStreamID = streamID }
+        queue.sync {
+            self.activeStreamID = streamID
+            self.queueWideGamut = wideGamut
+            self.queueColorTransition = false
+        }
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         } catch {
@@ -302,6 +309,31 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         self.config = config
         self.stream = stream
+    }
+
+    static func isWideGamutDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayCopyColorSpace(displayID).isWideGamutRGB
+    }
+
+    private static func tagColorSpace(_ pixelBuffer: CVPixelBuffer, wideGamut: Bool) {
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferColorPrimariesKey,
+            wideGamut ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2,
+            .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_sRGB,
+            .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            .shouldPropagate
+        )
     }
 
     @MainActor
@@ -377,10 +409,35 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else { return }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: displayID)
+        let wideGamut = Self.isWideGamutDisplay(displayID)
+        let prevColorSpaceName = config.colorSpaceName
+        let prevWideGamut = prevColorSpaceName == CGColorSpace.displayP3
+        let gamutChanged = wideGamut != prevWideGamut
         nativePixelSize = (pixelWidth, pixelHeight)
         applyFittedSize(to: config)
-        try await stream.updateContentFilter(filter)
-        try await stream.updateConfiguration(config)
+        config.colorSpaceName = wideGamut ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+        if gamutChanged {
+            queue.sync { self.queueColorTransition = true }
+        }
+        do {
+            try await stream.updateContentFilter(filter)
+            try await stream.updateConfiguration(config)
+            if gamutChanged {
+                queue.sync {
+                    self.queueWideGamut = wideGamut
+                    self.queueColorTransition = false
+                    self.firstPictureBuffer = nil
+                    self.lastPixelBuffer = nil
+                    self.forceNextKeyframe = true
+                }
+            }
+        } catch {
+            config.colorSpaceName = prevColorSpaceName
+            if gamutChanged {
+                queue.sync { self.queueColorTransition = false }
+            }
+            throw error
+        }
     }
 
     @MainActor
@@ -392,10 +449,14 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: newDisplayID)
+        let wideGamut = Self.isWideGamutDisplay(newDisplayID)
         let prevDisplayID = self.displayID
         let prevNativeSize = self.nativePixelSize
         let prevFps = self.fps
         let prevShowsCursor = config.showsCursor
+        let prevColorSpaceName = config.colorSpaceName
+        let prevWideGamut = prevColorSpaceName == CGColorSpace.displayP3
+        let gamutChanged = wideGamut != prevWideGamut
         self.displayID = newDisplayID
         self.nativePixelSize = (pixelWidth, pixelHeight)
         if let fps {
@@ -406,12 +467,18 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.showCursor = showCursor
             config.showsCursor = showCursor
         }
+        config.colorSpaceName = wideGamut ? CGColorSpace.displayP3 : CGColorSpace.sRGB
         applyFittedSize(to: config)
+        if gamutChanged {
+            queue.sync { self.queueColorTransition = true }
+        }
         var configUpdated = false
         do {
             try await stream.updateConfiguration(config)
             configUpdated = true
             queue.sync {
+                self.queueWideGamut = wideGamut
+                self.queueColorTransition = false
                 self.queueFps = max(1, self.fps)
                 self.recentMotionIntervalMs = 0
                 self.cancelSettleTimerLocked()
@@ -430,7 +497,29 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             config.showsCursor = prevShowsCursor
             applyFittedSize(to: config)
             if configUpdated {
-                try? await stream.updateConfiguration(config)
+                let appliedColorSpaceName = config.colorSpaceName
+                config.colorSpaceName = prevColorSpaceName
+                if gamutChanged {
+                    queue.sync { self.queueColorTransition = true }
+                }
+                do {
+                    try await stream.updateConfiguration(config)
+                    queue.sync {
+                        self.queueWideGamut = prevWideGamut
+                        self.queueColorTransition = false
+                        self.firstPictureBuffer = nil
+                        self.lastPixelBuffer = nil
+                        self.forceNextKeyframe = true
+                    }
+                } catch {
+                    config.colorSpaceName = appliedColorSpaceName
+                    queue.sync { self.queueColorTransition = false }
+                }
+            } else {
+                config.colorSpaceName = prevColorSpaceName
+                if gamutChanged {
+                    queue.sync { self.queueColorTransition = false }
+                }
             }
             throw error
         }
@@ -491,7 +580,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard activeStreamID == ObjectIdentifier(stream) else { return }
+        guard activeStreamID == ObjectIdentifier(stream), !queueColorTransition else { return }
         guard type == .screen, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]], let status = attachments.first?[.status] as? Int else { return }
@@ -509,6 +598,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 #endif
                 return
             }
+            Self.tagColorSpace(image, wideGamut: queueWideGamut)
             if awaitingFirstPicture { firstPictureBuffer = image }
             handleCapturedFrameLocked(image, timestampNs: stamp.value, forceKeyFrame: false)
         case .idle:

@@ -442,39 +442,11 @@ void openVddDialog() {
                                         GetModuleHandleW(nullptr), nullptr);
 }
 
-void triggerVirtualDisplayAction() {
-    if (dialogs.vddBusy || !model.reachable)
-        return;
-    if (model.hasVirtualDisplay) {
-        dialogs.vddBusy = true;
-        HWND owner = mainWindow;
-        std::string vid = model.virtualDisplayId;
-        std::thread([owner, vid] {
-            auto err = removeVirtualDisplay(vid);
-            auto *ptr = err ? new std::wstring(*err) : nullptr;
-            if (!PostMessageW(owner, vddActionDone, 0, (LPARAM)ptr))
-                delete ptr;
-        }).detach();
-        return;
-    }
-    if (!model.vddDriverInstalled) {
-        openVddDialog();
-        return;
-    }
-    dialogs.vddBusy = true;
-    HWND owner = mainWindow;
-    std::thread([owner] {
-        auto err = createVirtualDisplay(1920, 1080, false);
-        auto *ptr = err ? new std::wstring(*err) : nullptr;
-        if (!PostMessageW(owner, vddActionDone, 1, (LPARAM)ptr))
-            delete ptr;
-    }).detach();
-}
-
 // --- Software Update ---
 
 void startUpdateCheck(bool manual) {
-    if (dialogs.updateCheckBusy || dialogs.updateApplyBusy)
+    if (dialogs.updateCheckBusy || dialogs.updateApplyBusy ||
+        model.updateState == "downloading" || model.updateState == "verifying" || model.updateState == "installing")
         return;
     dialogs.updateCheckBusy = true;
     HWND owner = mainWindow;
@@ -502,6 +474,55 @@ void startUpdateCheck(bool manual) {
         if (PostMessageW(owner, updateChecked, manual ? 1 : 0, (LPARAM)result.get()))
             result.release();
     }).detach();
+}
+
+void promptAvailableUpdate() {
+    if (dialogs.updatePromptOpen || dialogs.updateApplyBusy || model.updateState != "available")
+        return;
+    dialogs.updatePromptOpen = true;
+    const std::string verStr = model.updateAvailable.empty() && dialogs.activeUpdateInfo
+                                   ? dialogs.activeUpdateInfo->version
+                                   : model.updateAvailable;
+    const std::string notesStr = model.updateNotes.empty() && dialogs.activeUpdateInfo
+                                     ? dialogs.activeUpdateInfo->notes
+                                     : model.updateNotes;
+    const std::wstring appTitle = T(tv::i18n::Key::AppTitle);
+    std::wstring instruction = T(tv::i18n::Key::UpdateAvailableTitle);
+    if (!verStr.empty())
+        instruction += L" (v" + tv::i18n::toWide(verStr) + L")";
+    const std::wstring content = tv::i18n::toWide(notesStr);
+    const std::wstring updateNowLabel = T(tv::i18n::Key::UpdateNowBtn);
+    const std::wstring updateLaterLabel = T(tv::i18n::Key::UpdateLaterBtn);
+
+    constexpr int kBtnUpdateNow = 1001;
+    constexpr int kBtnUpdateLater = 1002;
+    TASKDIALOG_BUTTON buttons[2] = {
+        {kBtnUpdateNow, updateNowLabel.c_str()},
+        {kBtnUpdateLater, updateLaterLabel.c_str()},
+    };
+    TASKDIALOGCONFIG cfg{};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = mainWindow;
+    cfg.hInstance = GetModuleHandleW(nullptr);
+    cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    cfg.pszWindowTitle = appTitle.c_str();
+    cfg.pszMainIcon = MAKEINTRESOURCEW(101);
+    cfg.pszMainInstruction = instruction.c_str();
+    cfg.pszContent = content.empty() ? nullptr : content.c_str();
+    cfg.cButtons = 2;
+    cfg.pButtons = buttons;
+    cfg.nDefaultButton = kBtnUpdateNow;
+
+    int pressed = 0;
+    const HRESULT hr = TaskDialogIndirect(&cfg, &pressed, nullptr, nullptr);
+    dialogs.updatePromptOpen = false;
+    const std::string currentVer = model.updateAvailable.empty() && dialogs.activeUpdateInfo
+                                       ? dialogs.activeUpdateInfo->version
+                                       : model.updateAvailable;
+    if (SUCCEEDED(hr) && pressed == kBtnUpdateNow && mainWindow && IsWindow(mainWindow) &&
+        model.updateState == "available" && currentVer == verStr) {
+        startUpdateInstall();
+    }
 }
 
 void startUpdateInstall() {

@@ -6,52 +6,25 @@ import XCTest
 @testable import TailRemote
 
 final class MediaTransportTests: XCTestCase {
-    static var backend: (any MediaTransportBackend)?
-    private static var requestedBackendKind: MediaTransportBackendKind = .tailrtc
-    private static var backendInitError: String?
+    static var backend: TailRTCBackend?
     private static var scorecardLines: [String] = []
 
     override class func setUp() {
         super.setUp()
         // Use synthetic audio mode so black-box tests do not require ScreenCaptureKit permissions.
-        requestedBackendKind = MediaTransportRegistry.configuredKind()
-        backendInitError = nil
-        do {
-            let created = try MediaTransportRegistry.makeBackend(
-                kind: requestedBackendKind,
-                useSystemAudioCapture: false
-            )
-            if created.kind != requestedBackendKind {
-                backend = nil
-                backendInitError = "Expected media backend '\(requestedBackendKind.rawValue)', got '\(created.kind.rawValue)'"
-            } else {
-                backend = created
-            }
-        } catch {
-            backend = nil
-            backendInitError = "Failed to initialize requested media backend '\(requestedBackendKind.rawValue)': \(error.localizedDescription)"
-        }
+        backend = TailRTCBackend(useSystemAudioCapture: false)
         scorecardLines = []
     }
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        if let err = Self.backendInitError {
-            XCTFail(err)
-            throw MediaError(err)
-        }
-        let activeBackend = try XCTUnwrap(Self.backend, "Media backend was not initialized")
-        XCTAssertEqual(
-            activeBackend.kind,
-            Self.requestedBackendKind,
-            "Active backend '\(activeBackend.kind.rawValue)' does not match requested '\(Self.requestedBackendKind.rawValue)'"
-        )
+        _ = try XCTUnwrap(Self.backend, "Media backend was not initialized")
     }
 
     override class func tearDown() {
         let header = """
         ================================================================================
-        TailRemote Media Transport Scorecard (Backend: \(backend?.kind.rawValue ?? "uninitialized"))
+        TailRemote Media Transport Scorecard (Backend: tailrtc)
         ================================================================================
         """
         print("\n" + header)
@@ -69,7 +42,7 @@ final class MediaTransportTests: XCTestCase {
     // MARK: - Helpers
 
     struct Harness {
-        let session: any MediaTransportSession
+        let session: TailRTCSession
         let receiver: BlackBoxReceiverPeer
         let proxy: UDPImpairmentProxy
         let senderReceivedMessages: LockedArray<String>
@@ -181,7 +154,7 @@ final class MediaTransportTests: XCTestCase {
     }
 
     func startVideoFeed(
-        session: any MediaTransportSession,
+        session: TailRTCSession,
         width: Int = 1280,
         height: Int = 720,
         fps: Int = 30,
@@ -224,7 +197,7 @@ final class MediaTransportTests: XCTestCase {
         }
     }
 
-    func startAudioFeed(session: any MediaTransportSession) -> Task<Void, Never> {
+    func startAudioFeed(session: TailRTCSession) -> Task<Void, Never> {
         let generator = SyntheticAudioGenerator()
         let intervalNs: UInt64 = 10_000_000 // 10 ms
         return Task.detached(priority: .userInitiated) {

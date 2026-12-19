@@ -310,4 +310,12 @@ inline void bgraToNv12Bt709Scaled(const uint8_t* bgra, int srcStride,
     }
 }
 
+inline bool isSystemCursorHidden(bool queryOk, uint32_t flags, bool hasCursor) {
+    return queryOk && ((flags & 0x00000001u) == 0u || !hasCursor);
+}
+
+inline const char* resolveCaptureErrorCode(bool sessionLocked) {
+    return sessionLocked ? "session-locked" : "";
+}
+
 } // namespace tv

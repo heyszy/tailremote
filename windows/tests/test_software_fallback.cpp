@@ -1,4 +1,5 @@
 #include "../host/media/CapturePolicy.h"
+#include "../host/media/EncoderSelection.h"
 
 #include <cmath>
 #include <cstdio>
@@ -200,12 +201,71 @@ static void testSoftwareBridgeRecoveryPolicy() {
     CHECK(softwareBridgeSuppressedPid(state) == 0u);
 }
 
+void testSystemCursorHiddenPolicy() {
+    CHECK(!isSystemCursorHidden(false, 0u, false));
+    CHECK(isSystemCursorHidden(true, 0u, true));
+    CHECK(isSystemCursorHidden(true, 0x00000002u, true));
+    CHECK(isSystemCursorHidden(true, 0x00000001u, false));
+    CHECK(!isSystemCursorHidden(true, 0x00000001u, true));
+}
+
+void testCaptureErrorCodePolicy() {
+    CHECK(std::strcmp(resolveCaptureErrorCode(true), "session-locked") == 0);
+    CHECK(std::strcmp(resolveCaptureErrorCode(false), "") == 0);
+}
+
+void testHardwareEncoderWatchdogAndTransferPolicy() {
+    CHECK(useBt709SdrTransfer(0x1002u, "H.264 Encoder"));
+    CHECK(useBt709SdrTransfer(0u, "AMD H.264 Hardware Encoder MFT"));
+    CHECK(useBt709SdrTransfer(0u, "AMF H.264 Encoder"));
+    CHECK(!useBt709SdrTransfer(0x10DEu, "NVIDIA H.264 Encoder MFT"));
+    CHECK(!useBt709SdrTransfer(0x8086u, "Intel Quick Sync Video H.264 Encoder MFT"));
+    CHECK(!useBt709SdrTransfer(0u, "H264 Encoder MFT"));
+
+    CHECK(isHardwareEncoderImplementation("h264_mf"));
+    CHECK(isHardwareEncoderImplementation("h264_mf (GPU 1)"));
+    CHECK(isHardwareEncoderImplementation("hevc_mf"));
+    CHECK(!isHardwareEncoderImplementation("h264_mf_software"));
+    CHECK(!isHardwareEncoderImplementation(""));
+
+    HardwareEncoderWatchdog sw{};
+    sw.reset(false);
+    for (int i = 0; i < 60; ++i) {
+        CHECK(!sw.recordSubmitAndCheckStalled(1000 + i * 200, 0));
+    }
+
+    HardwareEncoderWatchdog hw{};
+    hw.reset(true);
+    for (int i = 0; i < 19; ++i) {
+        CHECK(!hw.recordSubmitAndCheckStalled(1000 + i * 200, 0));
+    }
+    CHECK(hw.recordSubmitAndCheckStalled(1000 + 19 * 200, 0));
+
+    hw.reset(true);
+    for (int i = 0; i < 25; ++i) {
+        CHECK(!hw.recordSubmitAndCheckStalled(5000 + i * 50, 0));
+    }
+    CHECK(!hw.recordSubmitAndCheckStalled(7499, 0));
+    CHECK(hw.recordSubmitAndCheckStalled(7500, 0));
+
+    hw.reset(true);
+    CHECK(!hw.recordSubmitAndCheckStalled(1000, 0));
+    CHECK(!hw.recordSubmitAndCheckStalled(1100, 1));
+    CHECK(!hw.armed);
+    for (int i = 0; i < 30; ++i) {
+        CHECK(!hw.recordSubmitAndCheckStalled(5000 + i * 200, 0));
+    }
+}
+
 int main() {
     testSoftwareFallbackPolicy();
     testSoftwareBridgeRecoveryPolicy();
     testDesktopSwitchPolicy();
     testBgraToNv12Bt709Colors();
     testBgraToNv12OddDimensionsAndSubsampling();
+    testSystemCursorHiddenPolicy();
+    testCaptureErrorCodePolicy();
+    testHardwareEncoderWatchdogAndTransferPolicy();
     std::printf("PASS test_software_fallback (%d checks)\n", g_checks);
     return 0;
 }

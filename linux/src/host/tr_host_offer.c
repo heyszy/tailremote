@@ -1,67 +1,18 @@
 #include "tr_host_internal.h"
+#include "util/tr_curl.h"
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-typedef struct {
-    char buf[512];
-    size_t len;
-} tr_curl_buf_t;
-
-static size_t tr_curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
-    tr_curl_buf_t *b = (tr_curl_buf_t *)userdata;
-    size_t n = size * nmemb;
-    if (!b || n == 0) return n;
-    size_t avail = sizeof(b->buf) - 1 - b->len;
-    size_t take = n < avail ? n : avail;
-    if (take > 0) {
-        memcpy(b->buf + b->len, ptr, take);
-        b->len += take;
-        b->buf[b->len] = '\0';
-    }
-    return n;
-}
-
 static bool check_peer_reverse_control(const char *peer_dns, uint16_t https_port, bool switch_direction) {
     if (!peer_dns || !peer_dns[0]) return false;
-    void *h = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return false;
+    const tr_curl_api_t *curl = tr_curl_get();
+    if (!curl) return false;
 
-    void *(*fn_init)(void) = NULL;
-    int (*fn_setopt)(void *, int, ...) = NULL;
-    int (*fn_perform)(void *) = NULL;
-    int (*fn_getinfo)(void *, int, ...) = NULL;
-    void (*fn_cleanup)(void *) = NULL;
-    void *(*fn_slist_append)(void *, const char *) = NULL;
-    void (*fn_slist_free)(void *) = NULL;
-
-    void *s1 = dlsym(h, "curl_easy_init");
-    void *s2 = dlsym(h, "curl_easy_setopt");
-    void *s3 = dlsym(h, "curl_easy_perform");
-    void *s4 = dlsym(h, "curl_easy_getinfo");
-    void *s5 = dlsym(h, "curl_easy_cleanup");
-    void *s6 = dlsym(h, "curl_slist_append");
-    void *s7 = dlsym(h, "curl_slist_free_all");
-    if (!s1 || !s2 || !s3 || !s4 || !s5 || !s6 || !s7) {
-        dlclose(h);
-        return false;
-    }
-    memcpy(&fn_init, &s1, sizeof(fn_init));
-    memcpy(&fn_setopt, &s2, sizeof(fn_setopt));
-    memcpy(&fn_perform, &s3, sizeof(fn_perform));
-    memcpy(&fn_getinfo, &s4, sizeof(fn_getinfo));
-    memcpy(&fn_cleanup, &s5, sizeof(fn_cleanup));
-    memcpy(&fn_slist_append, &s6, sizeof(fn_slist_append));
-    memcpy(&fn_slist_free, &s7, sizeof(fn_slist_free));
-
-    void *easy = fn_init();
-    if (!easy) {
-        dlclose(h);
-        return false;
-    }
+    void *easy = curl->easy_init();
+    if (!easy) return false;
 
     char origin[320];
     char url[384];
@@ -72,31 +23,32 @@ static bool check_peer_reverse_control(const char *peer_dns, uint16_t https_port
     }
     snprintf(url, sizeof(url), "%s/api/control-state", origin);
 
-    tr_curl_buf_t resp;
-    memset(&resp, 0, sizeof(resp));
+    char resp_buf[512];
+    resp_buf[0] = '\0';
+    tr_curl_buf_t resp = { .buf = resp_buf, .cap = sizeof(resp_buf), .len = 0 };
     void *hdrs = NULL;
 
-    fn_setopt(easy, 10002 /* CURLOPT_URL */, url);
-    fn_setopt(easy, 10004 /* CURLOPT_PROXY */, "");
-    fn_setopt(easy, 99    /* CURLOPT_NOSIGNAL */, 1L);
-    fn_setopt(easy, 155   /* CURLOPT_TIMEOUT_MS */, 3000L);
-    fn_setopt(easy, 156   /* CURLOPT_CONNECTTIMEOUT_MS */, 2000L);
-    fn_setopt(easy, 20011 /* CURLOPT_WRITEFUNCTION */, tr_curl_write_cb);
-    fn_setopt(easy, 10001 /* CURLOPT_WRITEDATA */, &resp);
+    (void)curl->easy_setopt(easy, TR_CURLOPT_URL, url);
+    (void)curl->easy_setopt(easy, TR_CURLOPT_PROXY, "");
+    (void)curl->easy_setopt(easy, TR_CURLOPT_NOSIGNAL, 1L);
+    (void)curl->easy_setopt(easy, TR_CURLOPT_TIMEOUT_MS, 3000L);
+    (void)curl->easy_setopt(easy, TR_CURLOPT_CONNECTTIMEOUT_MS, 2000L);
+    (void)curl->easy_setopt(easy, TR_CURLOPT_WRITEFUNCTION, tr_curl_write_buf_cb);
+    (void)curl->easy_setopt(easy, TR_CURLOPT_WRITEDATA, &resp);
 
     if (switch_direction) {
         char origin_hdr[352];
         snprintf(origin_hdr, sizeof(origin_hdr), "Origin: %s", origin);
-        hdrs = fn_slist_append(hdrs, origin_hdr);
-        fn_setopt(easy, 47    /* CURLOPT_POST */, 1L);
-        fn_setopt(easy, 60    /* CURLOPT_POSTFIELDSIZE */, 0L);
-        fn_setopt(easy, 10023 /* CURLOPT_HTTPHEADER */, hdrs);
+        hdrs = curl->slist_append(hdrs, origin_hdr);
+        (void)curl->easy_setopt(easy, TR_CURLOPT_POST, 1L);
+        (void)curl->easy_setopt(easy, TR_CURLOPT_POSTFIELDSIZE, 0L);
+        (void)curl->easy_setopt(easy, TR_CURLOPT_HTTPHEADER, hdrs);
     }
 
     bool viewing = false;
-    if (fn_perform(easy) == 0) {
+    if (curl->easy_perform(easy) == 0) {
         long code = 0;
-        fn_getinfo(easy, 2097154 /* CURLINFO_RESPONSE_CODE */, &code);
+        (void)curl->easy_getinfo(easy, TR_CURLINFO_RESPONSE_CODE, &code);
         if (code == 200 && resp.len > 0) {
             tr_jv_t *root = tr_json_parse(resp.buf, resp.len);
             if (tr_jv_is_obj(root)) {
@@ -106,29 +58,34 @@ static bool check_peer_reverse_control(const char *peer_dns, uint16_t https_port
         }
     }
 
-    if (hdrs) fn_slist_free(hdrs);
-    fn_cleanup(easy);
-    dlclose(h);
+    if (hdrs) curl->slist_free_all(hdrs);
+    curl->easy_cleanup(easy);
     return viewing && !switch_direction;
 }
 
-static bool release_pending_offer_locked(tr_host_t *host, uint64_t offer_id) {
+static void release_pending_offer_locked(tr_host_t *host, uint64_t offer_id,
+                                         bool *out_invalidated, bool *out_replaced) {
     bool invalidated = false;
+    bool replaced = false;
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         if (host->pending_offers_list[i].active && host->pending_offers_list[i].id == offer_id) {
             invalidated = host->pending_offers_list[i].invalidated;
+            replaced = host->pending_offers_list[i].replaced;
             memset(&host->pending_offers_list[i], 0, sizeof(host->pending_offers_list[i]));
             if (host->pending_offers > 0) host->pending_offers--;
-            return invalidated;
+            if (out_invalidated) *out_invalidated = invalidated;
+            if (out_replaced) *out_replaced = replaced;
+            return;
         }
     }
-    return true;
+    if (out_invalidated) *out_invalidated = true;
+    if (out_replaced) *out_replaced = false;
 }
 
 static void release_pending_offer(tr_host_t *host, uint64_t offer_id) {
     if (!host) return;
     pthread_mutex_lock(&host->mu);
-    release_pending_offer_locked(host, offer_id);
+    release_pending_offer_locked(host, offer_id, NULL, NULL);
     bool need_wake = tr_host_update_idle_state_locked(host);
     pthread_mutex_unlock(&host->mu);
     if (need_wake) tr_host_wake_reaper(host);
@@ -178,6 +135,21 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     bool want_audio = tr_jv_bool(tr_jv_get(body, "audio"), false);
     bool show_cursor = tr_jv_bool(tr_jv_get(body, "showCursor"), false);
     bool switch_direction = tr_jv_bool(tr_jv_get(body, "switchDirection"), false);
+    char client_id[65] = {0};
+    const char *raw_cid = tr_jv_str(tr_jv_get(body, "clientId"), NULL);
+    if (raw_cid) {
+        while (*raw_cid == ' ' || *raw_cid == '\t' || *raw_cid == '\r' || *raw_cid == '\n') raw_cid++;
+        size_t cid_len = strlen(raw_cid);
+        while (cid_len > 0 && (raw_cid[cid_len - 1] == ' ' || raw_cid[cid_len - 1] == '\t' ||
+                               raw_cid[cid_len - 1] == '\r' || raw_cid[cid_len - 1] == '\n')) {
+            cid_len--;
+        }
+        if (cid_len > sizeof(client_id) - 1) cid_len = sizeof(client_id) - 1;
+        if (cid_len > 0) {
+            memcpy(client_id, raw_cid, cid_len);
+            client_id[cid_len] = '\0';
+        }
+    }
     const char *codec_req = tr_jv_str(tr_jv_get(body, "codec"), "");
     const char *pref_codec = tr_jv_str(tr_jv_get(body, "preferredCodec"), "");
     int hevc_level = 0;
@@ -220,20 +192,27 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     if (!is_stopping && !direct_revoked) {
         int sess_slot = -1;
         int pend_slot = -1;
+        bool replaceable = false;
         for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
             if (!host->sessions[i] && sess_slot < 0) sess_slot = i;
+            if (client_id[0] && host->sessions[i] && strcmp(host->sessions[i]->client_id, client_id) != 0) {
+                replaceable = true;
+            }
             if (!host->pending_offers_list[i].active && pend_slot < 0) pend_slot = i;
         }
-        if (sess_slot >= 0 && pend_slot >= 0) {
+        if ((sess_slot >= 0 || replaceable) && pend_slot >= 0) {
             has_slot = true;
             offer_id = ++host->next_pending_offer_id;
             host->pending_offers_list[pend_slot].active = true;
             host->pending_offers_list[pend_slot].id = offer_id;
             snprintf(host->pending_offers_list[pend_slot].owner,
                      sizeof(host->pending_offers_list[pend_slot].owner), "%s", owner);
+            snprintf(host->pending_offers_list[pend_slot].client_id,
+                     sizeof(host->pending_offers_list[pend_slot].client_id), "%s", client_id);
             host->pending_offers_list[pend_slot].invalidated = false;
+            host->pending_offers_list[pend_slot].replaced = false;
             host->pending_offers++;
-            host->idle_since_ms = 0;
+            host->vdisp.idle_since_ms = 0;
         }
     }
     pthread_mutex_unlock(&host->mu);
@@ -330,8 +309,15 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         return;
     }
     s->in_use = true;
-    tr_host_generate_random_hex(s->id, 16);
+    if (!tr_host_generate_random_hex(s->id, 16)) {
+        free(s);
+        release_pending_offer(host, offer_id);
+        tr_json_free(body);
+        tailhttp_send_error(conn, 500, "Failed to initialize session", NULL, false);
+        return;
+    }
     snprintf(s->owner, sizeof(s->owner), "%s", owner);
+    snprintf(s->client_id, sizeof(s->client_id), "%s", client_id);
     snprintf(s->display_id, sizeof(s->display_id), "%s", display_id);
     snprintf(s->host_ip, sizeof(s->host_ip), "%s", host_ips[0]);
     s->direct = is_direct_req;
@@ -423,25 +409,38 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     bool published = false;
     bool stopping_now = false;
     bool offer_invalidated = false;
+    bool offer_replaced = false;
     direct_revoked = false;
     bool need_wake = false;
+    tr_session_t *displaced[TR_MAX_SESSIONS];
+    int displaced_count = 0;
     pthread_mutex_lock(&host->mu);
     stopping_now = host->stopping;
-    offer_invalidated = release_pending_offer_locked(host, offer_id);
+    release_pending_offer_locked(host, offer_id, &offer_invalidated, &offer_replaced);
     if (is_direct_req &&
         ((!host->cfg.direct_mode && !host->direct_http) ||
          host->direct_auth_gen != offer_direct_gen)) {
         direct_revoked = true;
     }
-    if (!stopping_now && !direct_revoked && !offer_invalidated) {
+    if (!stopping_now && !direct_revoked && !offer_invalidated && !offer_replaced) {
+        if (s->client_id[0]) {
+            for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+                tr_session_t *existing = host->sessions[i];
+                if (existing && strcmp(existing->client_id, s->client_id) != 0) {
+                    tr_host_detach_session_locked(host, existing);
+                    displaced[displaced_count++] = existing;
+                }
+                pending_offer_t *po = &host->pending_offers_list[i];
+                if (po->active && strcmp(po->client_id, s->client_id) != 0) {
+                    po->replaced = true;
+                }
+            }
+        }
         for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
             if (!host->sessions[i]) {
                 s->created_ms = tr_host_now_ms();
                 host->sessions[i] = s;
-                host->idle_since_ms = 0;
-                if (host->headless_name[0] && strcmp(s->display_id, host->headless_name) == 0) {
-                    host->vdisp_lease_until_ms = 0;
-                }
+                tr_vdisp_on_session_attached(&host->vdisp, s->display_id);
                 published = true;
                 tr_host_refresh_idle_inhibit_locked(host);
                 break;
@@ -452,6 +451,13 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         need_wake = tr_host_update_idle_state_locked(host);
     }
     pthread_mutex_unlock(&host->mu);
+    if (published || displaced_count > 0) tr_host_sync_sleep_inhibit(host);
+    for (int i = 0; i < displaced_count; ++i) {
+        if (displaced[i]->rtc) {
+            tailrtc_send_datachannel(displaced[i]->rtc, "session-replaced", 16);
+        }
+        tr_host_teardown_session_resources(displaced[i]);
+    }
     if (need_wake) tr_host_wake_reaper(host);
 
     if (!published) {
@@ -461,6 +467,8 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         } else if (offer_invalidated) {
             tailhttp_send_error(conn, 409, "The other desktop is controlling this one.",
                                 "reverse-control", false);
+        } else if (offer_replaced) {
+            tailhttp_send_error(conn, 404, "Session closed", NULL, false);
         } else {
             tailhttp_send_error(conn, stopping_now ? 503 : 429,
                                 stopping_now ? "Host shutting down" : "Host session limit reached",

@@ -63,6 +63,19 @@ typedef struct {
     PFN_vaPutImage               vaPutImage;
 } vaapi_libs_t;
 
+typedef struct {
+    uint8_t  log2_min_luma_cb_size_minus3;
+    uint8_t  log2_diff_max_min_luma_cb_size;
+    uint8_t  log2_min_luma_tb_size_minus2;
+    uint8_t  log2_diff_max_min_luma_tb_size;
+    uint8_t  max_transform_hierarchy_depth_inter;
+    uint8_t  max_transform_hierarchy_depth_intra;
+    uint8_t  diff_cu_qp_delta_depth;
+    uint8_t  ctu_log2;
+    uint32_t ctu_size;
+    uint32_t min_cb_size;
+} tr_vaapi_hevc_geom_t;
+
 typedef struct tr_vaapi_ctx {
     pthread_mutex_t lock;
     vaapi_libs_t    libs;
@@ -106,6 +119,7 @@ typedef struct tr_vaapi_ctx {
     bool         bitrate_dirty;
     uint8_t      h264_profile_idc;
     uint8_t      level_idc;
+    tr_vaapi_hevc_geom_t hevc_geom;
     char         backend_tag[24];
 
     uint32_t     frame_num;
@@ -136,6 +150,9 @@ int tr_vaapi_upload_shm_to_nv12(tr_vaapi_ctx_t *enc, const tr_frame_t *frame);
 int tr_vaapi_import_dmabuf_via_vpp(tr_vaapi_ctx_t *enc, const tr_frame_t *frame);
 void tr_vaapi_dmabuf_cache_clear(tr_vaapi_ctx_t *enc);
 
+void tr_vaapi_hevc_select_geom(uint32_t block_sizes_attr, VAEntrypoint entrypoint,
+                               const char *vendor, tr_vaapi_hevc_geom_t *out);
+
 int tr_vaapi_build_h264_buffers(tr_vaapi_ctx_t *enc, bool is_idr,
                                 VABufferID *bufs, int *nbufs, int max_bufs);
 int tr_vaapi_build_hevc_buffers(tr_vaapi_ctx_t *enc, bool is_idr,
@@ -147,6 +164,6 @@ size_t tr_vaapi_pack_h264_slice_hdr(const tr_vaapi_ctx_t *enc, bool is_idr,
                                     uint8_t *out, size_t out_cap, uint32_t *out_bits);
 size_t tr_vaapi_pack_hevc_vps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t out_cap);
 size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t out_cap);
-size_t tr_vaapi_pack_hevc_pps(uint8_t *out, size_t out_cap);
+size_t tr_vaapi_pack_hevc_pps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t out_cap);
 size_t tr_vaapi_pack_hevc_slice_hdr(const tr_vaapi_ctx_t *enc, bool is_idr,
                                     uint8_t *out, size_t out_cap, uint32_t *out_bits);

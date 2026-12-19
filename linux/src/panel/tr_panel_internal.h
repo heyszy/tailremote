@@ -6,52 +6,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-/* Minimal runtime dlopen ABI for libcurl (parallel peer /api/device probing) */
-enum {
-    TR_CURL_GLOBAL_DEFAULT          = 3,
-    TR_CURLOPT_NOSIGNAL             = 99,
-    TR_CURLOPT_TIMEOUT_MS           = 155,
-    TR_CURLOPT_CONNECTTIMEOUT_MS    = 156,
-    TR_CURLOPT_WRITEDATA            = 10001,
-    TR_CURLOPT_URL                  = 10002,
-    TR_CURLOPT_PROXY                = 10004,
-    TR_CURLOPT_PRIVATE              = 10103,
-    TR_CURLOPT_WRITEFUNCTION        = 20011,
-    TR_CURLINFO_PRIVATE             = 1048597,
-    TR_CURLINFO_RESPONSE_CODE       = 2097154,
-    TR_CURLINFO_NAMELOOKUP_TIME     = 3145732, /* CURLINFO_DOUBLE (0x300000) + 4 */
-    TR_CURLINFO_CONNECT_TIME        = 3145733, /* CURLINFO_DOUBLE (0x300000) + 5 */
-    TR_CURLMOPT_MAX_TOTAL_CONNECTIONS = 13,
-    TR_CURLMSG_DONE                 = 1,
-};
-
-typedef struct {
-    int msg;
-    void *easy_handle;
-    union {
-        void *whatever;
-        int result;
-    } data;
-} tr_curl_msg_t;
-
-typedef struct {
-    void *h_curl;
-    bool loaded;
-    int (*global_init)(long flags);
-    void *(*easy_init)(void);
-    int (*easy_setopt)(void *curl, int option, ...);
-    int (*easy_getinfo)(void *curl, int info, ...);
-    void (*easy_cleanup)(void *curl);
-    void *(*multi_init)(void);
-    int (*multi_add_handle)(void *multi, void *easy);
-    int (*multi_remove_handle)(void *multi, void *easy);
-    int (*multi_perform)(void *multi, int *running_handles);
-    int (*multi_poll)(void *multi, void *extra_fds, unsigned int extra_nfds, int timeout_ms, int *numfds);
-    tr_curl_msg_t *(*multi_info_read)(void *multi, int *msgs_in_queue);
-    int (*multi_cleanup)(void *multi);
-    int (*multi_setopt)(void *multi, int option, ...);
-} tr_curl_t;
-
 typedef struct {
     struct wl_buffer *buffer;
     uint8_t *data;
@@ -122,8 +76,7 @@ typedef struct {
     tr_layout_t layout;
     int64_t last_refresh_ms;
 
-    /* Async peer discovery (/api/device probing via dlopen libcurl) */
-    tr_curl_t curl;
+    /* Async peer discovery (/api/device probing via shared tr_curl) */
     pthread_t probe_thread;
     pthread_mutex_t probe_mu;
     bool probe_mu_init;
@@ -146,6 +99,17 @@ typedef struct {
     char wake_feedback[96];
     bool wake_is_err;
     int wake_evfd;
+
+    /* Async live-state refresh worker */
+    pthread_t refresh_thread;
+    pthread_mutex_t refresh_mu;
+    bool refresh_mu_init;
+    bool refresh_thread_active;
+    bool refresh_done;
+    bool refresh_queued;
+    uint64_t refresh_gen;
+    uint64_t refresh_start_gen;
+    tr_panel_state_t *refresh_result;
 
     /* Async update launcher worker */
     pthread_t update_thread;
@@ -177,11 +141,13 @@ typedef struct {
 
 void tr_panel_start_peer_probe_async(tr_wl_panel_t *p);
 void tr_panel_poll_peer_probe_result(tr_wl_panel_t *p);
+void tr_panel_start_refresh_async(tr_wl_panel_t *p);
+void tr_panel_invalidate_refresh(tr_wl_panel_t *p);
+void tr_panel_poll_refresh_result(tr_wl_panel_t *p);
+void tr_panel_cleanup_refresh(tr_wl_panel_t *p);
 
 bool tr_panel_gfx_load(tr_gfx_t *g);
 void tr_panel_gfx_unload(tr_gfx_t *g);
-bool tr_panel_curl_load(tr_curl_t *c);
-void tr_panel_curl_unload(tr_curl_t *c);
 
 void tr_panel_show_toast(tr_wl_panel_t *p, const char *msg, int64_t duration_ms);
 void tr_panel_poll_pending_clips(tr_wl_panel_t *p, int64_t now, bool *any_pending);

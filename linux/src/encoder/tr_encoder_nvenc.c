@@ -224,7 +224,7 @@ void *tr_nvenc_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *us
         hevc->hevcVUIParameters.videoFullRangeFlag           = 0;
         hevc->hevcVUIParameters.colourDescriptionPresentFlag = 1;
         hevc->hevcVUIParameters.colourPrimaries              = 1; /* BT.709 */
-        hevc->hevcVUIParameters.transferCharacteristics      = 1; /* BT.709 */
+        hevc->hevcVUIParameters.transferCharacteristics      = 13; /* sRGB */
         hevc->hevcVUIParameters.colourMatrix                 = 1; /* BT.709 */
     } else {
         if (cfg->h264_profile_idc == 66) {
@@ -253,7 +253,7 @@ void *tr_nvenc_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *us
         h264->h264VUIParameters.videoFullRangeFlag           = 0;
         h264->h264VUIParameters.colourDescriptionPresentFlag = 1;
         h264->h264VUIParameters.colourPrimaries              = 1; /* BT.709 */
-        h264->h264VUIParameters.transferCharacteristics      = 1; /* BT.709 */
+        h264->h264VUIParameters.transferCharacteristics      = 13; /* sRGB */
         h264->h264VUIParameters.colourMatrix                 = 1; /* BT.709 */
     }
 

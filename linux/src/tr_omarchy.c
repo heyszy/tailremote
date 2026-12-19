@@ -1,5 +1,6 @@
 #include "tr_omarchy.h"
 #include "tr_proc.h"
+#include "util/tr_proc_internal.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -446,11 +447,37 @@ static pid_t spawn_ai_terminal_cli_async(const char *prompt, char *out_cli, size
     const char *cli = NULL;
     if (!build_ai_terminal_argv(prompt, argv, &cli)) return -1;
 
+    int fd_upper = tr_proc_probe_fd_upper_bound();
+
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
-        tr_proc_close_fds_from(3);
-        _exit(tr_proc_spawn_detached(argv, NULL) == 0 ? 0 : 1);
+        int epfd[2];
+        if (tr_proc_open_cloexec_pipe(epfd) != 0) _exit(1);
+
+        pid_t gpid = fork();
+        if (gpid < 0) _exit(1);
+        if (gpid > 0) {
+            close(epfd[1]);
+            int exec_err = 0;
+            ssize_t rn = tr_proc_read_err_fd(epfd[0], &exec_err);
+            close(epfd[0]);
+            if (rn != 0) {
+                int st = 0;
+                while (waitpid(gpid, &st, 0) < 0 && errno == EINTR) {}
+                _exit(1);
+            }
+            _exit(0);
+        }
+
+        close(epfd[0]);
+        (void)setsid();
+        tr_proc_redirect_devnull(true, true);
+        tr_proc_close_fds_except(3, epfd[1], fd_upper);
+        execvp(argv[0], (char *const *)argv);
+        tr_proc_write_err_fd(epfd[1], errno ? errno : ENOENT);
+        close(epfd[1]);
+        _exit(127);
     }
 
     if (out_cli && cli_cap > 0) snprintf(out_cli, cli_cap, "%s", cli);

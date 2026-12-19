@@ -1,5 +1,6 @@
 #include "tr_panel_peer_actions.h"
 #include "host/tr_update.h"
+#include "util/tr_hypr.h"
 enum {
     TR_CLIP_OP_NONE = 0,
     TR_CLIP_OP_SHARE_URL = 1,
@@ -175,57 +176,9 @@ void tr_panel_cleanup_pending_clips(tr_wl_panel_t *p) {
     }
 }
 
-static bool str_contains_ci(const char *hay, const char *needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; ++p) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            ++i;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
-}
-
-static bool detect_hyprland(void) {
-    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    if (sig && sig[0] != '\0') return true;
-
-    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
-    if (desktop && str_contains_ci(desktop, "hyprland")) return true;
-
-    char hypr_dir[PATH_MAX];
-    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
-    int n = (xdg_rt && xdg_rt[0] != '\0')
-                ? snprintf(hypr_dir, sizeof(hypr_dir), "%s/hypr", xdg_rt)
-                : snprintf(hypr_dir, sizeof(hypr_dir), "/run/user/%u/hypr", (unsigned)geteuid());
-    if (n <= 0 || (size_t)n >= sizeof(hypr_dir)) return false;
-
-    DIR *d = opendir(hypr_dir);
-    if (!d) return false;
-    bool found = false;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.' &&
-            (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) {
-            continue;
-        }
-        char sock[PATH_MAX];
-        int sn = snprintf(sock, sizeof(sock), "%s/%s/.socket.sock", hypr_dir, ent->d_name);
-        if (sn > 0 && (size_t)sn < sizeof(sock) && access(sock, F_OK) == 0) {
-            found = true;
-            break;
-        }
-    }
-    closedir(d);
-    return found;
-}
-
 static void action_ai_fix(tr_wl_panel_t *p) {
     const char *platform_label = p->theme.detected ? "Linux/Omarchy"
-                               : detect_hyprland() ? "Linux/Hyprland"
+                               : tr_hypr_detect()  ? "Linux/Hyprland"
                                                    : "Linux/Wayland";
     const char *ts_status = p->state.network_error[0] ? p->state.network_error
                           : p->state.url[0]           ? p->state.url
@@ -318,6 +271,7 @@ static void action_toggle_direct(tr_wl_panel_t *p) {
     if (p->state.direct_enabled && p->state.direct_addr_count == 0) {
         p->state.direct_addr_count = tr_tailscale_local_ipv4s(p->state.direct_addrs, 8);
     }
+    tr_panel_invalidate_refresh(p);
     tr_panel_update_direct_url_and_qr(&p->state);
     tr_panel_relayout(p);
 }
@@ -369,6 +323,7 @@ void tr_panel_action_commit_port_edit(tr_wl_panel_t *p) {
     }
     p->state.port_editing = false;
     p->state.port_err = false;
+    tr_panel_invalidate_refresh(p);
     tr_panel_update_direct_url_and_qr(&p->state);
     tr_panel_show_toast(p, "Direct Network port updated", 1800);
 }
@@ -390,6 +345,7 @@ static void action_rotate_direct_token(tr_wl_panel_t *p) {
         tr_panel_show_toast(p, err[0] ? err : "Failed to rotate Direct Network token", 2000);
         return;
     }
+    tr_panel_invalidate_refresh(p);
     tr_panel_update_direct_url_and_qr(&p->state);
     tr_panel_show_toast(p, "Direct Network token rotated", 1600);
 }
@@ -398,6 +354,7 @@ static void action_toggle_launch_at_login(tr_wl_panel_t *p) {
     bool next = !p->state.launch_at_login;
     if (tr_panel_autostart_set_enabled(next)) {
         p->state.launch_at_login = next;
+        tr_panel_invalidate_refresh(p);
         p->dirty = true;
     } else {
         tr_panel_show_toast(p, "Could not update autostart entry", 2000);

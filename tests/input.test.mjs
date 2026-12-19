@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inputSender } from '../web/input.js';
+import { canSwapCtrlCmd, inputSender } from '../web/input.js';
 import { trackpadGain } from '../web/input-touch.js';
 import { installMobileUI } from '../web/mobile-ui.js';
-import { createInputHarness as createStageHarness } from './input-harness.mjs';
+import { APPLE_NAV, createInputHarness as createStageHarness } from './input-harness.mjs';
 
 test('hardwareKey forwards Chromium dead keys (keyCode 229, key === "Dead")', () => {
   const { sent, dispatchKey } = createStageHarness();
@@ -623,4 +623,177 @@ test('installInput normalizes outermost right and bottom pixels to exact 1.0', (
   assert.deepEqual({ x: sent[0].x, y: sent[0].y }, { x: 0, y: 0 });
   assert.deepEqual({ x: sent[1].x, y: sent[1].y }, { x: 1, y: 1 });
   assert.deepEqual({ x: sent[2].x, y: sent[2].y }, { x: 1, y: 1 });
+});
+
+test('installInput distinguishes physical Ctrl+Wheel from browser pinch magnify', () => {
+  const { sent, dispatchKey, dispatchStage, dispatchWindow } = createStageHarness();
+
+  // Browser pinch (ctrlKey: true, deltaMode: 0, no physical Control held) -> magnify
+  dispatchStage('wheel', { clientX: 640, clientY: 360, ctrlKey: true, deltaMode: 0, deltaY: -10 });
+  assert.equal(sent.some((e) => e.type === 'magnify' && e.phase === 'begin'), true);
+  assert.equal(sent.some((e) => e.type === 'magnify' && e.phase === 'change'), true);
+
+  // Transition to physical Ctrl+Wheel ends active pinch before sending wheel
+  sent.length = 0;
+  dispatchKey('keydown', { code: 'ControlLeft', ctrlKey: true });
+  const w1 = dispatchStage('wheel', { clientX: 640, clientY: 360, ctrlKey: true, deltaMode: 0, deltaY: 120 });
+  assert.equal(w1.prevented, true);
+  assert.equal(sent.some((e) => e.type === 'magnify' && e.phase === 'end'), true);
+  assert.equal(sent.some((e) => e.type === 'wheel' && e.dy === 120), true);
+
+  // Release physical Control -> browser pinch works again
+  sent.length = 0;
+  dispatchKey('keyup', { code: 'ControlLeft', ctrlKey: false });
+  dispatchStage('wheel', { clientX: 640, clientY: 360, ctrlKey: true, deltaMode: 0, deltaY: -10 });
+  assert.equal(sent.some((e) => e.type === 'magnify' && e.phase === 'begin'), true);
+
+  // Line/page deltaMode with ctrlKey emits wheel even without prior Control keydown
+  sent.length = 0;
+  dispatchStage('wheel', { clientX: 640, clientY: 360, ctrlKey: true, deltaMode: 1, deltaY: 3 });
+  assert.equal(sent.some((e) => e.type === 'wheel' && e.dy === 48), true);
+  assert.equal(sent.some((e) => e.type === 'magnify' && e.phase === 'begin'), false);
+
+  // Blur clears physical Control state cleanly
+  dispatchKey('keydown', { code: 'ControlRight', ctrlKey: true });
+  dispatchWindow('blur', {});
+  sent.length = 0;
+  dispatchStage('wheel', { clientX: 640, clientY: 360, ctrlKey: true, deltaMode: 0, deltaY: -10 });
+  assert.equal(sent.some((e) => e.type === 'magnify' && e.phase === 'begin'), true);
+});
+
+test('installInput reconciles stale mouse buttons from event.buttons without teleporting', () => {
+  const { stage, sent, dispatchStage, dispatchWindow } = createStageHarness();
+
+  // Press button 0 at (100, 100), then miss mouseup and re-enter with buttons: 0
+  dispatchStage('mousedown', { button: 0, clientX: 100, clientY: 100, buttons: 1 });
+  const downPos = { x: sent[0].x, y: sent[0].y };
+  sent.length = 0;
+
+  dispatchWindow('mousemove', { clientX: 640, clientY: 360, buttons: 0, target: stage });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].action, 'up');
+  assert.equal(sent[0].button, 0);
+  assert.deepEqual({ x: sent[0].x, y: sent[0].y }, downPos);
+  assert.equal(sent[1].action, 'move');
+  assert.equal(sent[1].buttons, 0);
+
+  // Multi-button drag: partial release drops only released bit
+  sent.length = 0;
+  dispatchStage('mousedown', { button: 0, clientX: 200, clientY: 200, buttons: 1 });
+  dispatchStage('mousedown', { button: 2, clientX: 200, clientY: 200, buttons: 3 });
+  sent.length = 0;
+  dispatchWindow('mousemove', { clientX: 300, clientY: 200, buttons: 1, target: stage });
+  assert.equal(sent[0].action, 'up');
+  assert.equal(sent[0].button, 2);
+  assert.equal(sent[1].action, 'move');
+  assert.equal(sent[1].buttons, 1);
+
+  // Move outside stage with buttons: 0 releases remaining button and emits no clamped move
+  sent.length = 0;
+  dispatchWindow('mousemove', { clientX: 10, clientY: 10, buttons: 0, target: {} });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, 'up');
+  assert.equal(sent[0].button, 0);
+
+  // External drag-in (state.buttons === 0, event.buttons === 1) never synthesizes down
+  sent.length = 0;
+  dispatchWindow('mousemove', { clientX: 400, clientY: 300, buttons: 1, target: stage });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, 'move');
+  assert.equal(sent[0].buttons, 0);
+});
+
+test('installInput paste timeout aborts hung sync and drains queued keyboard input', async () => {
+  let receivedSignal = null;
+  const { sent, dispatchKey, dispatchWindow } = createStageHarness({
+    pasteTimeoutMs: 40,
+    onBeforePaste: (_ready, opts) => {
+      receivedSignal = opts?.signal || null;
+      return new Promise(() => {}); // hung forever
+    },
+  });
+
+  dispatchKey('keydown', { code: 'ControlLeft', ctrlKey: true });
+  dispatchKey('keydown', { code: 'KeyV', ctrlKey: true });
+  dispatchKey('keydown', { code: 'KeyA', ctrlKey: false });
+  dispatchKey('keyup', { code: 'ControlLeft', ctrlKey: false });
+
+  assert.ok(receivedSignal);
+  assert.equal(receivedSignal.aborted, false);
+
+  await new Promise((r) => setTimeout(r, 150));
+
+  assert.equal(receivedSignal.aborted, true);
+  assert.equal(sent.some((e) => e.action === 'down' && e.code === 'KeyV'), false);
+  assert.equal(sent.some((e) => e.action === 'down' && e.code === 'KeyA'), true);
+  assert.equal(sent.some((e) => e.action === 'up' && e.code === 'ControlLeft'), true);
+
+  // Blur / releaseAll aborts in-flight paste immediately
+  receivedSignal = null;
+  dispatchKey('keydown', { code: 'ControlLeft', ctrlKey: true });
+  dispatchKey('keydown', { code: 'KeyV', ctrlKey: true });
+  assert.ok(receivedSignal);
+  assert.equal(receivedSignal.aborted, false);
+  dispatchWindow('blur', {});
+  assert.equal(receivedSignal.aborted, true);
+});
+
+test('installInput paste timeout resets on keepAlive progress and completes long uploads', async () => {
+  const { sent, dispatchKey } = createStageHarness({
+    pasteTimeoutMs: 40,
+    onBeforePaste: (_ready, opts) => new Promise((resolve) => {
+      let ticks = 0;
+      const iv = setInterval(() => {
+        ticks++;
+        opts?.keepAlive?.();
+        if (ticks >= 4) {
+          clearInterval(iv);
+          resolve(true);
+        }
+      }, 20);
+    }),
+  });
+
+  dispatchKey('keydown', { code: 'ControlLeft', ctrlKey: true });
+  dispatchKey('keydown', { code: 'KeyV', ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(sent.some((e) => e.action === 'down' && e.code === 'KeyV'), true);
+});
+
+test('swapCtrlCmd swaps Control and Meta on cross-OS desktop only, keeps Alt and paste sync', async () => {
+  const winNav = { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' };
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', { value: APPLE_NAV, configurable: true });
+    assert.deepEqual(['windows', 'linux', 'macos'].map((p) => canSwapCtrlCmd(p, false)), [true, true, false]);
+    assert.equal(canSwapCtrlCmd('windows', true), false);
+    Object.defineProperty(globalThis, 'navigator', { value: winNav, configurable: true });
+    assert.deepEqual(['macos', 'windows', 'linux'].map((p) => canSwapCtrlCmd(p, false)), [true, false, false]);
+    let pastes = 0;
+    const onBeforePaste = async (ready) => { await ready; pastes++; return true; };
+    const macToWin = createStageHarness({ nav: APPLE_NAV, getHost: () => ({ platform: 'windows' }), getSwapCtrlCmd: () => true, onBeforePaste });
+    macToWin.dispatchStage('mousedown', { button: 0, metaKey: true });
+    macToWin.dispatchStage('wheel', { deltaX: 0, deltaY: 12, deltaMode: 0, metaKey: true });
+    for (const [t, p] of [
+      ['keydown', { code: 'ControlRight', ctrlKey: true }], ['keyup', { code: 'ControlRight' }],
+      ['keydown', { code: 'AltLeft', altKey: true }], ['keyup', { code: 'AltLeft' }],
+      ['keydown', { code: 'MetaLeft', metaKey: true }], ['keydown', { code: 'KeyV', metaKey: true }],
+    ]) macToWin.dispatchKey(t, p);
+    macToWin.dispatchPaste();
+    await new Promise((r) => setTimeout(r, 20));
+    macToWin.dispatchKey('keyup', { code: 'MetaLeft' });
+    assert.deepEqual(macToWin.sent.filter((e) => e.type === 'key').map((e) => [e.action, e.code, e.modifiers]), [
+      ['down', 'MetaRight', 8], ['up', 'MetaRight', 0], ['down', 'AltLeft', 4], ['up', 'AltLeft', 0],
+      ['down', 'ControlLeft', 2], ['down', 'KeyV', 2], ['up', 'KeyV', 2], ['up', 'ControlLeft', 0],
+    ]);
+    assert.equal(macToWin.sent.find((e) => e.type === 'pointer' && e.action === 'down').modifiers, 2);
+    const wheel = macToWin.sent.find((e) => e.type === 'wheel');
+    assert.deepEqual([wheel.dx, wheel.dy, wheel.modifiers], [0, 12, 2]);
+    const winToMac = createStageHarness({ nav: winNav, getHost: () => ({ platform: 'macos' }), getSwapCtrlCmd: () => true, onBeforePaste });
+    for (const code of ['ControlLeft', 'KeyV']) winToMac.dispatchKey('keydown', { code, ctrlKey: true });
+    winToMac.dispatchPaste();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(pastes, 2);
+    assert.deepEqual(winToMac.sent.filter((e) => e.type === 'key').map((e) => [e.action, e.code, e.modifiers]), [['down', 'MetaLeft', 8], ['down', 'KeyV', 8]]);
+  } finally { if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav); else delete globalThis.navigator; }
 });

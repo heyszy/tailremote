@@ -45,7 +45,8 @@ enum class CaptureResult { Timeout, Frame, Recreate, DesktopSwitch, Error };
 class Desktop {
 public:
     static std::unique_ptr<Desktop> create(const Display& display, std::string* err = nullptr,
-                                           int targetWidth = 0, int targetHeight = 0);
+                                           int targetWidth = 0, int targetHeight = 0,
+                                           bool hdrOutput = false);
     ~Desktop();
     // Acquires and converts on the same D3D11 device.
     CaptureResult captureFrame(unsigned timeout, bool showCursor = false, std::string* err = nullptr);
@@ -64,6 +65,7 @@ public:
     const char* cursorShape() const { return cursorShape_; }
     const char* captureMode() const;
     const char* colorConvertMode() const { return colorConvertMode_; }
+    bool isHdrOutput() const { return hdrOutput_; }
 
 private:
     Desktop() = default;
@@ -73,7 +75,7 @@ private:
     static bool queryLiveOutputHdr(LUID adapterLuid, const std::wstring& deviceName,
                                    IDXGIOutput1* fallbackOutput, bool currentHdr);
     static bool isSecureDesktopActive();
-    bool init(const Display& display, std::string* err, int targetWidth, int targetHeight);
+    bool init(const Display& display, std::string* err, int targetWidth, int targetHeight, bool hdrOutput);
     bool openBridge(bool showCursor);
     ULONGLONG firstWgcFrameBy_{};
     ULONGLONG nextBridgeRetryAt_{};
@@ -121,6 +123,7 @@ private:
     ULONGLONG fallbackDupDeadline_{};
     ULONGLONG nextGdiCaptureAt_{};
     bool hdr_ = false;
+    bool hdrOutput_ = false;
     float sdrWhiteScale_ = 1.0f;
     ULONGLONG nextHdrCheckAt_{};
     std::unique_ptr<WgcBridgeClient> wgcBridge_;
@@ -155,6 +158,7 @@ private:
     ComPtr<ID3D11Texture2D> composited_;
     ComPtr<IDXGISurface1> compositedSurface_;
     ComPtr<ID3D11RenderTargetView> compositedRtv_;
+    ComPtr<ID3D11ShaderResourceView> compositedSrv_;
     int width_, height_;
 };
 }

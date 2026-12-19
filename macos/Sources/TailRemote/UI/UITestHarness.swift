@@ -1,6 +1,7 @@
 #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
 import AppKit
 import Foundation
+import ServiceManagement
 
 @MainActor
 enum UITestHarness {
@@ -28,6 +29,13 @@ enum UITestHarness {
 
     private static func pump(_ sec: TimeInterval) {
         RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: sec))
+    }
+
+    private static func pumpUntil(timeout: TimeInterval = 0.5, _ condition: () -> Bool) {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
     }
 
     private static func nextRand(_ s: inout UInt64) -> UInt64 {
@@ -115,6 +123,20 @@ enum UITestHarness {
         delegate.menuNeedsUpdate(menu)
         check(menu.items.count >= 5, "smoke-menu-items")
 
+        guard let mainMenu = NSApp.mainMenu,
+              mainMenu.delegate == nil,
+              let appMenu = mainMenu.items.first?.submenu,
+              appMenu.delegate == nil,
+              let quitItem = appMenu.items.first else {
+            fail("smoke-main-menu")
+        }
+        check(
+            quitItem.action == #selector(NSApplication.terminate(_:))
+                && quitItem.keyEquivalent == "q"
+                && quitItem.keyEquivalentModifierMask == .command,
+            "smoke-main-menu-quit"
+        )
+
         for h: CGFloat in [HubTheme.minHeight, 520, HubTheme.maxManualHeight, 300, 820] {
             resize(win, height: h)
             checkInvariants(win, "smoke-resize")
@@ -148,6 +170,20 @@ enum UITestHarness {
 
         check(vc.directCard.portPill.accessibilityPerformPress(), "smoke-popover-open")
         pump(0.02)
+        if let cmdQ = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .command,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "q",
+            charactersIgnoringModifiers: "q",
+            isARepeat: false,
+            keyCode: 12
+        ) {
+            check(!(NSApp.keyWindow?.performKeyEquivalent(with: cmdQ) ?? false), "smoke-popover-cmdq-fallthrough")
+        }
         check(vc.directCard.portPill.accessibilityPerformPress(), "smoke-popover-close")
 
         model.performBatch {
@@ -164,16 +200,33 @@ enum UITestHarness {
         win.layoutIfNeeded()
         check(model.shareTab == .tailscale && !vc.tailscaleCard.view.isHidden, "smoke-tab-ts-state")
 
+        let prevConnections = model.connections
+        model.connections = 1
         win.appearance = NSAppearance(named: .darkAqua)
+        win.appearance?.performAsCurrentDrawingAppearance {
+            vc.render(model.makeState(), force: true)
+        }
         win.layoutIfNeeded()
+        check(isLightColor(vc.statusLabel.textColor, in: vc.statusLabel.effectiveAppearance), "smoke-badge-dark")
+        win.appearance = NSAppearance(named: .aqua)
+        vc.render(model.makeState())
+        win.layoutIfNeeded()
+        check(!isLightColor(vc.statusLabel.textColor, in: vc.statusLabel.effectiveAppearance), "smoke-badge-light")
+        win.appearance = NSAppearance(named: .darkAqua)
+        vc.render(model.makeState())
+        win.layoutIfNeeded()
+        check(isLightColor(vc.statusLabel.textColor, in: vc.statusLabel.effectiveAppearance), "smoke-badge-dark-again")
         win.appearance = NSAppearance(named: .aqua)
         win.layoutIfNeeded()
+        model.connections = prevConnections
 
         for code in ["ja", "zh-Hans", "de", "en"] {
             AppLanguage.shared.overrideCode = code
             win.layoutIfNeeded()
             checkInvariants(win, "smoke-lang")
         }
+
+        runServiceSettingsSmoke(model: model, vc: vc, win: win)
 
         win.close()
         pump(0.03)
@@ -185,6 +238,88 @@ enum UITestHarness {
         checkInvariants(win, "smoke-reopen-bounds")
 
         log("[ui-smoke] PASS")
+    }
+
+    private static func runServiceSettingsSmoke(model: HubViewModel, vc: HubViewController, win: HubWindow) {
+        let originalHooks = model.serviceHooks
+        let savedPasteboard = NSPasteboard.general.string(forType: .string)
+        defer {
+            NonModalAlert.dismiss(tag: "launch-at-login-error")
+            NonModalAlert.dismiss(tag: "remote-unlock-error")
+            model.serviceHooks = originalHooks
+            model.refreshLocal()
+            NSPasteboard.general.clearContents()
+            if let savedPasteboard {
+                NSPasteboard.general.setString(savedPasteboard, forType: .string)
+            }
+        }
+
+        var launchStatus: SMAppService.Status = .notRegistered
+        var daemonStatus: SMAppService.Status = .notRegistered
+        var shouldFail = true
+
+        var hooks = HubViewModel.ServiceHooks()
+        hooks.launchAtLoginStatus = { launchStatus }
+        hooks.setLaunchAtLogin = { enabled in
+            if shouldFail {
+                throw NSError(domain: "SMAppServiceErrorDomain", code: 1, userInfo: [NSLocalizedDescriptionKey: "Operation not permitted"])
+            }
+            launchStatus = enabled ? .enabled : .notRegistered
+        }
+        hooks.lockScreenStatus = { daemonStatus }
+        hooks.setLockScreen = { enabled in
+            if shouldFail {
+                throw NSError(domain: "SMAppServiceErrorDomain", code: 2, userInfo: [NSLocalizedDescriptionKey: "Daemon registration failed"])
+            }
+            daemonStatus = enabled ? .enabled : .notRegistered
+        }
+        hooks.openLoginItemsSettings = {}
+        model.serviceHooks = hooks
+        model.refreshLocal()
+        win.layoutIfNeeded()
+        check(vc.launchAtLoginCheckbox.state == .off && vc.remoteUnlockCheckbox.state == .off, "smoke-service-initial")
+
+        vc.launchAtLoginCheckbox.performClick(nil)
+        pumpUntil { NonModalAlert.activeAlert(tag: "launch-at-login-error") != nil }
+        guard let launchAlert = NonModalAlert.activeAlert(tag: "launch-at-login-error") else {
+            fail("smoke-launch-alert-missing")
+        }
+        check(launchAlert.messageText == AppLanguage.t("alert.launchAtLoginFailed"), "smoke-launch-alert-title")
+        check(vc.launchAtLoginCheckbox.state == .off, "smoke-launch-reverted")
+        check(NonModalAlert.clickButton(tag: "launch-at-login-error", index: 1), "smoke-launch-copy-ai")
+        let launchCopied = NSPasteboard.general.string(forType: .string) ?? ""
+        check(launchCopied.contains("SMAppServiceErrorDomain (1)") && launchCopied.contains("status=notRegistered"), "smoke-launch-ai-payload")
+
+        launchStatus = .requiresApproval
+        vc.launchAtLoginCheckbox.performClick(nil)
+        pumpUntil { launchAlert.informativeText == AppLanguage.t("alert.loginItemRequiresApproval") }
+        check(launchAlert.informativeText == AppLanguage.t("alert.loginItemRequiresApproval"), "smoke-launch-alert-updated")
+        check(launchAlert.buttons.count > 1 && launchAlert.buttons[1].isEnabled, "smoke-launch-copy-reenabled")
+        check(NonModalAlert.clickButton(tag: "launch-at-login-error", index: 1), "smoke-launch-copy-ai-updated")
+        let launchUpdatedCopied = NSPasteboard.general.string(forType: .string) ?? ""
+        check(launchUpdatedCopied.contains("status=requiresApproval"), "smoke-launch-ai-payload-updated")
+        launchStatus = .notRegistered
+        NonModalAlert.dismiss(tag: "launch-at-login-error")
+
+        vc.remoteUnlockCheckbox.performClick(nil)
+        pumpUntil { NonModalAlert.activeAlert(tag: "remote-unlock-error") != nil }
+        guard let daemonAlert = NonModalAlert.activeAlert(tag: "remote-unlock-error") else {
+            fail("smoke-daemon-alert-missing")
+        }
+        check(daemonAlert.messageText == AppLanguage.t("alert.remoteUnlockFailed"), "smoke-daemon-alert-title")
+        check(vc.remoteUnlockCheckbox.state == .off, "smoke-daemon-reverted")
+        check(NonModalAlert.clickButton(tag: "remote-unlock-error", index: 1), "smoke-daemon-copy-ai")
+        let daemonCopied = NSPasteboard.general.string(forType: .string) ?? ""
+        check(daemonCopied.contains("SMAppServiceErrorDomain (2)") && daemonCopied.contains(PrivilegedDaemonService.plistName), "smoke-daemon-ai-payload")
+        NonModalAlert.dismiss(tag: "remote-unlock-error")
+
+        shouldFail = false
+        vc.launchAtLoginCheckbox.performClick(nil)
+        vc.remoteUnlockCheckbox.performClick(nil)
+        pumpUntil { vc.launchAtLoginCheckbox.state == .on && vc.remoteUnlockCheckbox.state == .on }
+        check(NonModalAlert.activeAlert(tag: "launch-at-login-error") == nil, "smoke-launch-ok-no-alert")
+        check(NonModalAlert.activeAlert(tag: "remote-unlock-error") == nil, "smoke-daemon-ok-no-alert")
+        check(vc.launchAtLoginCheckbox.state == .on && vc.remoteUnlockCheckbox.state == .on, "smoke-service-enabled")
     }
 
     private static func runFuzz(_ delegate: AppDelegate, seed: UInt64, steps: Int) {
@@ -282,6 +417,17 @@ enum UITestHarness {
         win.layoutIfNeeded()
         checkInvariants(win, "fuzz-final")
         log("[ui-fuzz] PASS seed=\(seed) steps=\(steps)")
+    }
+
+    private static func isLightColor(_ color: NSColor?, in appearance: NSAppearance) -> Bool {
+        guard let color else { return false }
+        var isLight = false
+        appearance.performAsCurrentDrawingAppearance {
+            guard let rgb = color.usingColorSpace(.sRGB) else { return }
+            let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+            isLight = luminance > 0.5
+        }
+        return isLight
     }
 }
 #endif

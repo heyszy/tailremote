@@ -102,6 +102,9 @@ set(TR_WOL_SOURCES
 set(TR_LINUX_SOURCES
   src/tr_json.c
   src/tr_proc.c
+  src/util/tr_proc_spawn.c
+  src/util/tr_curl.c
+  src/util/tr_hypr.c
   src/tr_settings.c
   src/tr_tailscale.c
   src/transfer/tr_transfer.c
@@ -109,6 +112,7 @@ set(TR_LINUX_SOURCES
   ${TR_WOL_SOURCES}
   src/host/tr_host.c
   src/host/tr_host_http.c
+  src/host/tr_tailscale_proxy_peer.c
   src/host/tr_host_status.c
   src/host/tr_host_media.c
   src/host/tr_host_offer.c
@@ -248,6 +252,8 @@ if(BUILD_TESTING)
     tests/test_input_xkb.c
     src/input/tr_input_xkb.c
     src/input/tr_input_hypr.c
+    src/util/tr_hypr.c
+    src/tr_proc.c
     src/tr_json.c
   )
   target_include_directories(test_input_xkb PRIVATE
@@ -265,13 +271,35 @@ if(BUILD_TESTING)
   add_executable(test_proc
     tests/test_proc.c
     src/tr_proc.c
+    src/util/tr_proc_spawn.c
   )
   target_include_directories(test_proc PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
   )
   target_compile_definitions(test_proc PRIVATE _GNU_SOURCE)
   target_compile_options(test_proc PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_proc COMMAND test_proc)
+
+  add_executable(test_vdisp_lifecycle
+    tests/test_vdisp_lifecycle.c
+    src/capture/tr_capture_displays.c
+    src/util/tr_hypr.c
+    src/tr_json.c
+    src/tr_proc.c
+    src/util/tr_proc_spawn.c
+  )
+  target_include_directories(test_vdisp_lifecycle PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_vdisp_lifecycle PRIVATE _GNU_SOURCE)
+  target_compile_options(test_vdisp_lifecycle PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_vdisp_lifecycle PRIVATE pthread m)
+  add_test(NAME test_vdisp_lifecycle COMMAND test_vdisp_lifecycle)
 
   add_executable(test_update_check
     tests/test_update_check.c
@@ -279,6 +307,7 @@ if(BUILD_TESTING)
     src/panel/tr_panel_layout.c
     src/tr_json.c
     src/tr_proc.c
+    src/util/tr_proc_spawn.c
   )
   target_include_directories(test_update_check PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -323,6 +352,7 @@ if(BUILD_TESTING)
   add_executable(test_wol
     tests/test_wol.c
     ${TR_WOL_SOURCES}
+    src/util/tr_curl.c
     src/tr_settings.c
     src/tr_json.c
   )
@@ -335,8 +365,38 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_wol PRIVATE dl)
+  target_link_libraries(test_wol PRIVATE dl pthread)
   add_test(NAME test_wol COMMAND test_wol)
+
+  add_executable(test_local_auth
+    tests/test_local_auth.c
+    src/tr_settings.c
+    src/tr_json.c
+    src/tailhttp/tailhttp_request.c
+  )
+  target_include_directories(test_local_auth PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_local_auth PRIVATE _GNU_SOURCE)
+  target_compile_options(test_local_auth PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  add_test(NAME test_local_auth COMMAND test_local_auth)
+
+  add_executable(test_vaapi_hevc_geom
+    tests/test_vaapi_hevc_geom.c
+    src/encoder/tr_vaapi_buffers.c
+    src/encoder/tr_vaapi_bitstream.c
+  )
+  target_include_directories(test_vaapi_hevc_geom PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_vaapi_hevc_geom PRIVATE _GNU_SOURCE)
+  target_compile_options(test_vaapi_hevc_geom PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_vaapi_hevc_geom COMMAND test_vaapi_hevc_geom)
 
   add_executable(tailhttp_test_host
     tests/tailhttp_test_host.c
@@ -373,6 +433,61 @@ if(BUILD_TESTING)
     pthread
   )
   add_test(NAME test_tailhttp_guards COMMAND test_tailhttp_guards)
+
+  add_executable(test_tailscale_proxy_peer
+    tests/test_tailscale_proxy_peer.c
+    src/host/tr_tailscale_proxy_peer.c
+  )
+  target_include_directories(test_tailscale_proxy_peer PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_tailscale_proxy_peer PRIVATE _GNU_SOURCE)
+  target_compile_options(test_tailscale_proxy_peer PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_tailscale_proxy_peer COMMAND test_tailscale_proxy_peer)
+
+  add_executable(test_tailscale
+    tests/test_tailscale.c
+    src/tr_tailscale.c
+    src/tr_json.c
+    src/tr_proc.c
+    src/util/tr_proc_spawn.c
+  )
+  target_include_directories(test_tailscale PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_tailscale PRIVATE _GNU_SOURCE TR_TAILSCALE_TEST_HOOKS=1)
+  target_compile_options(test_tailscale PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  add_test(NAME test_tailscale COMMAND test_tailscale)
+
+  add_executable(test_serve_error_log
+    tests/test_serve_error_log.c
+  )
+  target_include_directories(test_serve_error_log PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_serve_error_log PRIVATE _GNU_SOURCE)
+  target_compile_options(test_serve_error_log PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_serve_error_log COMMAND test_serve_error_log)
+
+  add_executable(test_transfer_sanitize
+    tests/test_transfer_sanitize.c
+    src/transfer/tr_transfer.c
+  )
+  target_include_directories(test_transfer_sanitize PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_transfer_sanitize PRIVATE _GNU_SOURCE)
+  target_compile_options(test_transfer_sanitize PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_transfer_sanitize PRIVATE tailhttp pthread)
+  add_test(NAME test_transfer_sanitize COMMAND test_transfer_sanitize)
 
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

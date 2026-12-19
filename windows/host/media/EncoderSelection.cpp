@@ -16,38 +16,54 @@ namespace {
 using Clock = std::chrono::steady_clock;
 struct Candidate { std::string name, label; ComPtr<ID3D11Device> device; };
 struct Measured { Candidate candidate; EncoderMetrics metrics; };
-using CacheKey = std::tuple<LONG, DWORD, int, int, int, VideoCodec, H264Profile>;
+using CacheKey = std::tuple<LONG, DWORD, int, int, int, VideoCodec, H264Profile, bool>;
 std::mutex cacheMutex;
 FlatMap<CacheKey, std::string> cache;
 
 bool measure(Encoder& enc, ID3D11Texture2D* sample, const uint8_t* nv12, int fps, bool onCaptureGpu,
              EncoderMetrics& out, std::string* err) {
     constexpr int kProbeFrames = 16;
+    std::mutex probeMutex;
     FlatMap<int64_t, Clock::time_point> submits;
     std::vector<double> latency;
     std::vector<double> bufferedFrames;
+    int64_t lastSubmittedPts = 0;
     bool key = false;
+    struct CallbackGuard {
+        Encoder& enc;
+        ~CallbackGuard() { enc.setPacketCallback({}); }
+    } cbGuard{enc};
+    enc.setPacketCallback([&](const EncodedPacket& p) {
+        std::lock_guard lk(probeMutex);
+        key |= p.key;
+        if (auto it = submits.find(p.pts); it != submits.end() && p.pts > 0) {
+            // Burst-submit probe frames to measure per-frame output latency.
+            const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - it->second).count();
+            const double lagMs = (std::max(lastSubmittedPts, p.pts) - p.pts) / 90.0;
+            latency.push_back(std::max(elapsed, lagMs));
+            bufferedFrames.push_back(lagMs * fps / 1000.0);
+        }
+    });
     const auto start = Clock::now();
     for (int i = 0; i < kProbeFrames; ++i) {
         int64_t pts = i * 90000 / fps;
-        submits.emplace(pts, Clock::now());
-        auto onPacket = [&](const EncodedPacket& p) {
-            key |= p.key;
-            if (auto it = submits.find(p.pts); it != submits.end() && p.pts > 0) {
-                // Burst-submit probe frames to measure per-frame output latency.
-                double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - it->second).count();
-                double lagMs = (pts - p.pts) / 90.0;
-                latency.push_back(std::max(elapsed, lagMs));
-                bufferedFrames.push_back(lagMs * fps / 1000.0);
-            }
-        };
+        {
+            std::lock_guard lk(probeMutex);
+            submits.emplace(pts, Clock::now());
+        }
         const bool ok = sample
-            ? enc.encode(sample, pts, i == 0 || i == 8, onPacket, err)
-            : enc.encodeNv12(nv12, pts, i == 0 || i == 8, onPacket, err);
+            ? enc.encode(sample, pts, i == 0 || i == 8, err)
+            : enc.encodeNv12(nv12, pts, i == 0 || i == 8, err);
         if (!ok) {
             return false;
         }
+        std::lock_guard lk(probeMutex);
+        lastSubmittedPts = pts;
     }
+    if (!enc.drain(250, err)) {
+        return false;
+    }
+    enc.setPacketCallback({});
     const double totalMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     if (!key || latency.size() < 6) {
         if (err) *err = "No usable low-delay stream";
@@ -65,7 +81,7 @@ bool measure(Encoder& enc, ID3D11Texture2D* sample, const uint8_t* nv12, int fps
 
 std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, VideoCodec codec, int fps, int bitrate,
                                       std::string& implementation, const std::vector<std::string>& failed,
-                                      std::string* err, H264Profile h264Profile) {
+                                      std::string* err, H264Profile h264Profile, bool hdr) {
     ComPtr<ID3D11Device> source;
     sample->GetDevice(&source);
     D3D11_TEXTURE2D_DESC desc{};
@@ -76,12 +92,13 @@ std::unique_ptr<Encoder> selectEncoder(ID3D11Texture2D* sample, UINT vendor, Vid
     if (!setHrError(dxgi->GetAdapter(&adapter), "Identify capture adapter", err)) return nullptr;
     DXGI_ADAPTER_DESC info{};
     if (!setHrError(adapter->GetDesc(&info), "Read capture adapter", err)) return nullptr;
-    CacheKey key{info.AdapterLuid.HighPart, info.AdapterLuid.LowPart, int(desc.Width), int(desc.Height), fps, codec, h264Profile};
+    const bool useHdr = hdr && codec == VideoCodec::H265;
+    CacheKey key{info.AdapterLuid.HighPart, info.AdapterLuid.LowPart, int(desc.Width), int(desc.Height), fps, codec, h264Profile, useHdr};
     std::string cached;
     { std::lock_guard lock(cacheMutex); if (auto i = cache.find(key); i != cache.end()) cached = i->second; }
     auto open = [&](const Candidate& choice, std::string* openErr) -> std::unique_ptr<Encoder> {
         auto enc = std::make_unique<Encoder>();
-        if (!enc->open(source.Get(), choice.name, desc.Width, desc.Height, fps, bitrate, choice.device.Get(), openErr, h264Profile))
+        if (!enc->open(source.Get(), choice.name, desc.Width, desc.Height, fps, bitrate, choice.device.Get(), openErr, h264Profile, useHdr))
             return nullptr;
         return enc;
     };
@@ -186,7 +203,7 @@ std::unique_ptr<Encoder> selectNv12Encoder(int width, int height, VideoCodec cod
         if (err) *err = "Invalid NV12 frame dimensions";
         return nullptr;
     }
-    CacheKey key{0, 0, width, height, fps, codec, h264Profile};
+    CacheKey key{0, 0, width, height, fps, codec, h264Profile, false};
     std::string cached;
     { std::lock_guard lock(cacheMutex); if (auto i = cache.find(key); i != cache.end()) cached = i->second; }
 
@@ -250,6 +267,18 @@ std::unique_ptr<Encoder> selectNv12Encoder(int width, int height, VideoCodec cod
         }
     }
     return selectSoftwareEncoder(width, height, codec, fps, bitrate, implementation, failed, err, h264Profile);
+}
+
+void invalidateEncoderCache(std::string_view implementation) {
+    if (implementation.empty()) return;
+    std::lock_guard lock(cacheMutex);
+    for (auto it = cache.begin(); it != cache.end();) {
+        if (it->second == implementation) {
+            it = cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool supportsHardwareHEVC() {

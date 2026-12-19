@@ -1,15 +1,19 @@
+#include "media/TimerResolution.h"
 #include "media/WgcTrayBridge.h"
 #include "cli/Cli.h"
+#include "Firewall.h"
 #include "Host.h"
 #include "I18n.h"
 #include "Json.h"
 #include "Service.h"
+#include "SettingsStore.h"
 #include "Tailnet.h"
+#include "transfer/Transfer.h"
 #include "updater/Updater.h"
 #include "VirtualDisplay.h"
 #include "WinFs.h"
 #include <windows.h>
-#include <winhttp.h>
+#include "HttpClient.h"
 #include <objbase.h>
 #include <shellapi.h>
 #include <roapi.h>
@@ -44,15 +48,15 @@ struct TrayUpdateState {
 std::mutex trayUpdateMutex;
 TrayUpdateState trayUpdateState;
 
-INTERNET_PORT trayApiPort() {
-    static const INTERNET_PORT cached = []() -> INTERNET_PORT {
+uint16_t trayApiPort() {
+    static const uint16_t cached = []() -> uint16_t {
         wchar_t buf[16]{};
         DWORD n = GetEnvironmentVariableW(L"TAILREMOTE_PANEL_PORT", buf, ARRAYSIZE(buf));
         if (n > 0 && n < ARRAYSIZE(buf)) {
             wchar_t* end = nullptr;
             unsigned long v = wcstoul(buf, &end, 10);
             if (end && *end == L'\0' && v >= 1024 && v <= 65535) {
-                return static_cast<INTERNET_PORT>(v);
+                return static_cast<uint16_t>(v);
             }
         }
         return 17581;
@@ -61,42 +65,23 @@ INTERNET_PORT trayApiPort() {
 }
 
 bool fetchTrayUpdateState(TrayUpdateState& out) {
-    using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
-    HttpHandle http(WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
-                    WinHttpCloseHandle);
-    if (!http) return false;
-    WinHttpSetTimeouts(http.get(), 500, 500, 500, 1000);
-    const INTERNET_PORT port = trayApiPort();
-    HttpHandle conn(WinHttpConnect(http.get(), L"127.0.0.1", port, 0), WinHttpCloseHandle);
-    if (!conn) return false;
-    HttpHandle req(WinHttpOpenRequest(conn.get(), L"GET", L"/api/status", nullptr,
-                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0),
-                   WinHttpCloseHandle);
-    if (!req) return false;
-    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    const std::wstring headers = L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n";
-    if (!WinHttpSetOption(req.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
-        !WinHttpSendRequest(req.get(), headers.c_str(), DWORD(-1), nullptr, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req.get(), nullptr)) {
-        return false;
+    const uint16_t port = trayApiPort();
+    std::wstring headers = L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n";
+    if (const std::string localKey = tv::settings::readLocalKey(); !localKey.empty()) {
+        headers += tv::settings::kLocalKeyHeaderW;
+        headers += L": ";
+        headers += tv::i18n::toWide(localKey);
+        headers += L"\r\n";
     }
-    DWORD status = 0, sz = sizeof(status);
-    if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             nullptr, &status, &sz, nullptr) ||
-        status != 200) {
-        return false;
-    }
-    std::string body;
-    char buf[4096];
-    DWORD count = 0;
-    do {
-        if (quitting || !WinHttpReadData(req.get(), buf, sizeof(buf), &count) ||
-            body.size() + count > 256 * 1024) {
-            return false;
-        }
-        body.append(buf, count);
-    } while (count);
-    auto doc = tv::JsonDoc::parse(body);
+    tv::http::RequestOptions opts;
+    opts.method = L"GET";
+    opts.path = L"/api/status";
+    opts.headers = headers.c_str();
+    opts.maxBytes = 256 * 1024;
+    opts.shouldCancel = [] { return quitting.load(); };
+    auto resp = tv::http::requestDirect(L"127.0.0.1", port, opts, 500, 500, 500, 1000);
+    if (!resp.transportOk || resp.truncated || resp.status != 200) return false;
+    auto doc = tv::JsonDoc::parse(resp.body);
     if (!doc) return false;
     auto u = doc.root()["update"];
     if (!u.isObject()) return false;
@@ -274,7 +259,12 @@ LRESULT CALLBACK messages(HWND window, UINT msg, WPARAM w, LPARAM l) {
         auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, window, nullptr);
         DestroyMenu(menu);
         if (choice == 1) panel();
-        if (choice == 3) panel(L"--check-updates");
+        if (choice == 3) {
+            const bool inFlight = cachedUpdate.state == "downloading" ||
+                                  cachedUpdate.state == "verifying" ||
+                                  cachedUpdate.state == "installing";
+            panel(inFlight ? nullptr : L"--check-updates");
+        }
         if (choice == 2 && IsWindow(window)) DestroyWindow(window);
         return 0;
     }
@@ -293,6 +283,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     {
         int wargc = 0;
         if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+            if (wargc >= 2 && std::wstring_view(wargv[1]) == L"--read-clipboard-files") {
+                LocalFree(wargv);
+                return tv::Transfer::runReadClipboardFilesHelper();
+            }
             if (wargc >= 2 && std::wstring_view(wargv[1]) == L"--setup") {
                 LocalFree(wargv);
                 return installer::runInstaller(instance, show);
@@ -313,6 +307,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
                 LocalFree(wargv);
                 return tv::vdd::runInstallVdd(vargs);
             }
+            if (wargc >= 2 && std::wstring_view(wargv[1]) == L"--sync-firewall") {
+                LocalFree(wargv);
+                return tv::ensureFirewallRules() ? 0 : 1;
+            }
             LocalFree(wargv);
         }
     }
@@ -325,6 +323,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     if (arg == L"--start-service") return tv::startService();
     if (arg == L"--request-start-service") return tv::requestStartService();
     if (arg == L"--host") {
+        tv::allowHighTimerResolution();
         HANDLE single = CreateMutexW(nullptr, FALSE, L"Global\\TailRemote.Host");
         if (!single) return 1;
         if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(single); return 0; }

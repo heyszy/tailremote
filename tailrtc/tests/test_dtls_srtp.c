@@ -643,7 +643,7 @@ static void test_srtp_rfc3711_edge_cases(const tailrtc_srtp_keys_t *tx_keys,
         dup_tx_len = 18;
         CHECK(tailrtc_srtp_protect_rtp(tx, dup_tx, &dup_tx_len, (int)sizeof(dup_tx)) < 0);
 
-        /* Unencrypted authenticated SRTCP (E = 0) per RFC 3711 §3.4 */
+        /* Unencrypted SRTCP (E = 0) MUST be rejected per RFC 8827 */
         uint8_t k_a_rtcp[20];
         uint8_t iv[16], zeros[20];
         memset(zeros, 0, sizeof(zeros));
@@ -663,9 +663,19 @@ static void test_srtp_rfc3711_edge_cases(const tailrtc_srtp_keys_t *tx_keys,
         CHECK(tailrtc_hmac_sha1(k_a_rtcp, sizeof(k_a_rtcp), plain_rtcp, 28, hmac_full) == 0);
         memcpy(plain_rtcp + 28, hmac_full, 10);
         int plain_rtcp_len = 38;
-        CHECK(tailrtc_srtp_unprotect_rtcp(rx, plain_rtcp, &plain_rtcp_len) == 0);
-        CHECK(plain_rtcp_len == 24);
-        CHECK(memcmp(plain_rtcp + 8, "PLAIN_RTCP_BODY!", 16) == 0);
+        CHECK(tailrtc_srtp_unprotect_rtcp(rx, plain_rtcp, &plain_rtcp_len) < 0);
+
+        /* Encrypted SRTCP (E = 1) on the same SSRC still succeeds */
+        uint8_t enc_rtcp[64];
+        memset(enc_rtcp, 0, sizeof(enc_rtcp));
+        enc_rtcp[0] = 0x80; enc_rtcp[1] = 201; enc_rtcp[3] = 3;
+        enc_rtcp[4] = 0x33; enc_rtcp[5] = 0x44; enc_rtcp[6] = 0x55; enc_rtcp[7] = 0x66;
+        memcpy(enc_rtcp + 8, "ENCR_RTCP_BODY!!", 16);
+        int enc_rtcp_len = 24;
+        CHECK(tailrtc_srtp_protect_rtcp(tx, enc_rtcp, &enc_rtcp_len, (int)sizeof(enc_rtcp)) == 0);
+        CHECK(tailrtc_srtp_unprotect_rtcp(rx, enc_rtcp, &enc_rtcp_len) == 0);
+        CHECK(enc_rtcp_len == 24);
+        CHECK(memcmp(enc_rtcp + 8, "ENCR_RTCP_BODY!!", 16) == 0);
     }
 
     tailrtc_srtp_destroy(tx);

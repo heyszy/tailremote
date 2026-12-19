@@ -30,6 +30,11 @@ extension AppLanguage {
         "update.checkFailedTitle": "Update check failed",
         "alert.openFailed": "Could not open {name}",
         "alert.checkTailscale": "Check that both devices are connected to Tailscale.",
+        "alert.launchAtLoginFailed": "Could not update Launch at Login",
+        "alert.remoteUnlockFailed": "Could not update Remote Unlock",
+        "alert.launchAtLoginSummary": "macOS could not update the login item for TailRemote.",
+        "alert.remoteUnlockSummary": "macOS could not update the Remote Unlock background service.",
+        "alert.loginItemRequiresApproval": "Allow TailRemote in System Settings → General → Login Items, then try again.",
         "ai.directFailed": "Direct network couldn’t start on this port.",
         "ai.tailscaleFailed": "Tailscale connection hit an unexpected issue.",
         "tailscale.tunRequired": "Tailscale requires TUN mode (userspace unsupported).",
@@ -94,6 +99,9 @@ extension AppLanguage {
     update.upToDateTitle
     update.upToDateBody
     update.ok
+    update.availableTitle
+    update.now
+    update.later
     ai.copy
     ai.copied
     devices.wake
@@ -165,6 +173,9 @@ extension AppLanguage {
         You’re up to date
         TailRemote {version} is currently the newest version available.
         OK
+        Update Available (v{version})
+        Update Now
+        Later
         Copy for AI
         Copied · Paste to AI
         Wake
@@ -178,9 +189,9 @@ extension AppLanguage {
         """),
         ("zh-Hans", """
         TailRemote · 仅本地
-        TailRemote · {count} 个已连接
+        TailRemote · {count} 个连接
         正在查找设备…
-        暂无其他在线 TailRemote 设备
+        暂无其他在线的 TailRemote 设备
         {name} · 正在控制此 Mac
         {name} · 不可用
         打开 TailRemote…
@@ -188,7 +199,7 @@ extension AppLanguage {
         检查更新…
         发现新版本 (v{version})…
         退出 TailRemote
-        {count} 个已连接
+        {count} 个连接
         就绪
         待授权
         离线
@@ -207,9 +218,9 @@ extension AppLanguage {
         请在 Tailscale 控制台开启 HTTPS 证书
         打开控制台
         直连网络
-        所有网卡已启用 · 选择要分享的地址
+        所有网络已就绪 · 选择要共享的地址
         同时支持 Wi-Fi、EasyTier、NetBird 或 WireGuard
-        重置访问令牌并注销已登录的浏览器
+        重置访问口令并断开已连接的浏览器
         点击修改端口
         直连网络端口
         应用
@@ -234,11 +245,14 @@ extension AppLanguage {
         已是最新版本
         TailRemote {version} 已是当前最新版本。
         好
+        发现新版本 (v{version})
+        立即更新
+        稍后
         复制给 AI 排错
         已复制 · 粘贴给 AI
         唤醒
         已通过 {host} 发送唤醒包
-        无同网段中继
+        无局域网中继
         唤醒失败
         刚刚
         {n} 分钟前
@@ -269,12 +283,12 @@ extension AppLanguage {
         前往授權
         已授權
         分享此 Mac
-        用手機掃碼，或複製連結
+        用手機掃描 QR 碼，或複製連結
         正在連線至 Tailscale…
         已複製
         複製連結
-        請在 Tailscale 控制台開啟 HTTPS 憑證
-        開啟控制台
+        請在 Tailscale 管理主控台開啟 HTTPS 憑證
+        開啟主控台
         直連網路
         所有介面已啟用 · 選擇要分享的位址
         同時支援 Wi-Fi、EasyTier、NetBird 或 WireGuard
@@ -303,11 +317,14 @@ extension AppLanguage {
         已是最新版本
         TailRemote {version} 已是目前最新版本。
         好
-        複製給 AI 排錯
+        有新版本可用 (v{version})
+        立即更新
+        稍後
+        複製給 AI 診斷
         已複製 · 貼給 AI
         喚醒
         已透過 {host} 傳送喚醒封包
-        無同網段中繼
+        無同區網中繼
         喚醒失敗
         剛剛
         {n} 分鐘前
@@ -347,16 +364,16 @@ extension AppLanguage {
         ダイレクト接続
         全インターフェース有効 · 共有するアドレスを選択
         Wi-Fi、EasyTier、NetBird、WireGuard にも対応
-        アクセストークンをリセットし既存ブラウザを切断
+        アクセストークンをリセットし、接続中のブラウザを切断
         クリックしてポートを変更
-        ダイレクトネットワークポート
+        ダイレクト接続ポート
         適用
         1024-65535（7443 と 17581 を除く）
         1024〜65535 のポートを入力してください（7443・17581 は不可）。
         マイデバイス
         他のデバイスを検索中…
-        他のデバイスがまだありません
-        別の Mac で TailRemote を開いてワンクリック接続するか、上の QR コードをスキャンしてください。
+        他のデバイスはありません
+        別の Mac で TailRemote を開いてワンクリックで接続するか、スマホで上の QR コードを読み取ってください。
         この Mac を操作中
         オンライン
         オフライン
@@ -364,7 +381,7 @@ extension AppLanguage {
         接続済み
         表示
         リモートロック解除
-        macOS のロック画面でリモートからパスワード入力を許可
+        macOS のロック画面でリモートからのパスワード入力を許可
         ログイン時に起動
         v{version} をダウンロード中… {pct}%
         アップデートを検証中…
@@ -372,12 +389,15 @@ extension AppLanguage {
         最新バージョンです
         TailRemote {version} は現在最新です。
         OK
-        AI にコピーして診断
+        アップデートあり (v{version})
+        今すぐアップデート
+        後で
+        AI 診断用にコピー
         コピー済み · AI に貼り付け
         スリープ解除
-        {host} 経由でウェイクパケットを送信しました
-        同一LANに中継なし
-        ウェイク失敗
+        {host} 経由で起動パケットを送信しました
+        LAN 中継なし
+        スリープ解除に失敗
         たった今
         {n}分前
         {n}時間前
@@ -386,7 +406,7 @@ extension AppLanguage {
         ("ko", """
         TailRemote · 로컬
         TailRemote · {count}개 연결됨
-        데스크톱 검색 중…
+        기기 검색 중…
         온라인 상태인 다른 TailRemote 기기가 없습니다
         {name} · 이 Mac 제어 중
         {name} · 사용 불가
@@ -413,12 +433,12 @@ extension AppLanguage {
         링크 복사
         Tailscale 관리 콘솔에서 HTTPS 인증서를 활성화하세요
         콘솔 열기
-        직접 네트워크
-        모든 인터페이스 활성 · 공유할 주소 선택
-        Wi-Fi, EasyTier, NetBird 또는 WireGuard 허용
+        직접 연결
+        모든 네트워크 활성 · 공유할 주소 선택
+        Wi-Fi, EasyTier, NetBird, WireGuard 연결도 허용
         액세스 토큰 재설정 및 기존 브라우저 로그아웃
         클릭하여 포트 변경
-        직접 네트워크 포트
+        직접 연결 포트
         적용
         1024-65535 (7443, 17581 제외)
         1024~65535 사이의 포트를 입력하세요 (7443, 17581 제외).
@@ -436,16 +456,19 @@ extension AppLanguage {
         macOS 잠금 화면에서 원격으로 암호 입력 허용
         로그인 시 실행
         v{version} 다운로드 중… {pct}%
-        업데이트 확인 중…
+        업데이트 검증 중…
         설치 및 재시작 중…
         최신 버전입니다
-        TailRemote {version}은(는) 현재 최신 버전입니다.
+        현재 최신 버전(TailRemote {version})을 사용 중입니다.
         확인
-        AI에 복사하여 해결
+        업데이트 가능 (v{version})
+        지금 업데이트
+        나중에
+        AI용으로 복사
         복사됨 · AI에 붙여넣기
         깨우기
-        {host}을(를) 통해 깨우기 패킷을 보냈습니다
-        같은 LAN 릴레이 없음
+        {host} 경유로 깨우기 패킷을 보냈습니다.
+        동일 LAN 릴레이 없음
         깨우기 실패
         방금 전
         {n}분 전
@@ -455,7 +478,7 @@ extension AppLanguage {
         ("de", """
         TailRemote · Lokal
         TailRemote · {count} verbunden
-        Suche Desktops…
+        Suche nach Desktops…
         Keine weiteren TailRemote-Geräte online
         {name} · Steuert diesen Mac
         {name} · Nicht verfügbar
@@ -466,7 +489,7 @@ extension AppLanguage {
         TailRemote beenden
         {count} verbunden
         Bereit
-        Einrichtung
+        Einrichtung nötig
         Offline
         macOS-Berechtigungen erforderlich
         Bildschirmaufnahme
@@ -477,7 +500,7 @@ extension AppLanguage {
         Erlaubt
         Diesen Mac teilen
         Mit dem Handy scannen oder Link kopieren
-        Verbinde mit Tailscale…
+        Verbindung zu Tailscale…
         Kopiert
         Link kopieren
         HTTPS-Zertifikate in der Tailscale-Konsole aktivieren
@@ -486,15 +509,15 @@ extension AppLanguage {
         Alle Schnittstellen aktiv · Adresse zum Teilen wählen
         Auch WLAN, EasyTier, NetBird oder WireGuard zulassen
         Zugriffstoken zurücksetzen und aktive Browser abmelden
-        Klicken zum Ändern des Ports
-        Direct-Network-Port
-        Anwenden
+        Zum Ändern des Ports klicken
+        Direktnetzwerk-Port
+        Übernehmen
         1024-65535 (ohne 7443 und 17581)
         Gib einen Port zwischen 1024 und 65535 ein (nicht 7443 oder 17581).
         Meine Geräte
         Suche nach anderen Macs…
         Noch keine anderen Geräte
-        Öffnen Sie TailRemote auf einem anderen Mac oder scannen Sie den QR-Code oben.
+        Öffne TailRemote auf einem anderen Mac oder scanne oben den QR-Code.
         Steuert diesen Mac
         Online
         Offline
@@ -503,17 +526,20 @@ extension AppLanguage {
         Anzeigen
         Fernentsperrung
         Passworteingabe auf dem macOS-Sperrbildschirm erlauben
-        Beim Start öffnen
-        Lade v{version}… {pct}%
-        Überprüfe Update…
-        Installiere & starte neu…
-        Aktuell
+        Bei Anmeldung öffnen
+        v{version} wird geladen… {pct}%
+        Update wird überprüft…
+        Wird installiert & neu gestartet…
+        Auf dem neuesten Stand
         TailRemote {version} ist die neueste Version.
         OK
+        Update verfügbar (v{version})
+        Jetzt aktualisieren
+        Später
         Für KI kopieren
         Kopiert · In KI einfügen
         Aufwecken
-        Wake-Paket über {host} gesendet
+        Wecksignal über {host} gesendet
         Kein LAN-Relay
         Aufwecken fehlgeschlagen
         gerade eben
@@ -535,10 +561,10 @@ extension AppLanguage {
         Quitter TailRemote
         {count} connecté(s)
         Prêt
-        Configuration
+        À configurer
         Hors ligne
         Autorisations macOS requises
-        Enregistrement d’écran
+        Enregistrement de l’écran
         Afficher l’écran de ce Mac
         Accessibilité
         Contrôler souris et clavier
@@ -567,22 +593,25 @@ extension AppLanguage {
         Contrôle ce Mac
         En ligne
         Hors ligne
-        Connecter
+        Se connecter
         Connecté
         Afficher
-        Déverrouillage distant
-        Autoriser la saisie du mot de passe sur l’écran verrouillé
-        Ouvrir au démarrage
-        Téléchargement v{version}… {pct}%
+        Déverrouillage à distance
+        Autoriser la saisie du mot de passe à distance sur l’écran verrouillé
+        Ouvrir avec la session
+        Téléchargement de v{version}… {pct}\u{00A0}%
         Vérification…
         Installation et redémarrage…
         À jour
         TailRemote {version} est la dernière version disponible.
         OK
+        Mise à jour disponible (v{version})
+        Mettre à jour
+        Plus tard
         Copier pour l’IA
         Copié · Coller dans l’IA
         Réveiller
-        Paquet d’éveil envoyé via {host}
+        Signal de réveil envoyé via {host}
         Aucun relais LAN
         Échec du réveil
         à l’instant
@@ -604,7 +633,7 @@ extension AppLanguage {
         Salir de TailRemote
         {count} conectado(s)
         Listo
-        Configuración
+        Sin configurar
         Sin conexión
         Se requieren permisos de macOS
         Grabación de pantalla
@@ -628,7 +657,7 @@ extension AppLanguage {
         Puerto de red directa
         Aplicar
         1024-65535 (excepto 7443 y 17581)
-        Introduce un puerto entre 1024 y 65535 (no 7443 ni 17581).
+        Introduce un puerto entre 1024 y 65535 (excepto 7443 y 17581).
         Mis dispositivos
         Buscando otros Mac…
         Aún no hay otros dispositivos
@@ -640,19 +669,22 @@ extension AppLanguage {
         Conectado
         Mostrar
         Desbloqueo remoto
-        Permitir escribir la contraseña en la pantalla bloqueada de macOS
-        Iniciar al encender
+        Permitir escribir la contraseña a distancia en la pantalla de bloqueo de macOS
+        Abrir al iniciar sesión
         Descargando v{version}… {pct}%
         Verificando actualización…
         Instalando y reiniciando…
         Estás al día
         TailRemote {version} es la versión más reciente.
         Aceptar
+        Actualización disponible (v{version})
+        Actualizar ahora
+        Más tarde
         Copiar para IA
         Copiado · Pegar en IA
         Despertar
-        Paquete de activación enviado mediante {host}
-        Sin relé LAN
+        Paquete de activación enviado vía {host}
+        Sin relay LAN
         Error al despertar
         ahora mismo
         hace {n} min
@@ -670,7 +702,7 @@ extension AppLanguage {
         Conectar ao Tailscale
         Verificar atualizações…
         Atualização disponível (v{version})…
-        Sair do TailRemote
+        Encerrar TailRemote
         {count} conectado(s)
         Pronto
         Configurar
@@ -697,10 +729,10 @@ extension AppLanguage {
         Porta de rede direta
         Aplicar
         1024-65535 (exceto 7443 e 17581)
-        Digite uma porta entre 1024 e 65535 (não 7443 nem 17581).
+        Digite uma porta entre 1024 e 65535 (exceto 7443 e 17581).
         Meus dispositivos
         Procurando seus outros Macs…
-        Nenhum outro dispositivo ainda
+        Ainda não há outros dispositivos
         Abra o TailRemote em outro Mac para conectar com um clique, ou escaneie o código QR acima.
         Controlando este Mac
         Online
@@ -710,18 +742,21 @@ extension AppLanguage {
         Mostrar
         Desbloqueio remoto
         Permitir digitar sua senha na tela bloqueada do macOS
-        Iniciar com o sistema
+        Abrir ao iniciar sessão
         Baixando v{version}… {pct}%
         Verificando atualização…
         Instalando e reiniciando…
-        Você está atualizado
+        Tudo atualizado
         TailRemote {version} já é a versão mais recente.
         OK
+        Atualização disponível (v{version})
+        Atualizar agora
+        Mais tarde
         Copiar para IA
-        Copiado · Colar na IA
+        Copiado · Cole na IA
         Acordar
         Pacote de ativação enviado via {host}
-        Sem relé LAN
+        Sem relay LAN
         Falha ao acordar
         agora
         há {n} min

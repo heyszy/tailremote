@@ -563,7 +563,9 @@ void activate(int id) {
         const bool isInFlight = dialogs.updateApplyBusy || model.updateState == "downloading" ||
                                 model.updateState == "verifying" || model.updateState == "installing";
         if (isInFlight) return;
-        if (model.updateState == "available" || model.updateState == "error") {
+        if (model.updateState == "available") {
+            promptAvailableUpdate();
+        } else if (model.updateState == "error") {
             startUpdateInstall();
         } else {
             startUpdateCheck(true);

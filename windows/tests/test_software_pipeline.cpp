@@ -4,16 +4,18 @@
 #include <objbase.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
 using namespace tv;
 
-static int g_checks = 0;
+static std::atomic<int> g_checks{0};
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -96,6 +98,28 @@ struct CapturedPacket {
     NalSummary nals{};
 };
 
+struct PacketCollector {
+    Encoder* enc = nullptr;
+    VideoCodec codec = VideoCodec::H264;
+    std::mutex mu;
+    std::vector<CapturedPacket> packets;
+
+    PacketCollector(Encoder& e, VideoCodec c = VideoCodec::H264) : enc(&e), codec(c) {
+        enc->setPacketCallback([this](const EncodedPacket& p) {
+            CHECK(p.data != nullptr && p.size > 0);
+            std::lock_guard lk(mu);
+            packets.push_back({p.key, p.pts, p.size, parseAnnexBNals(p.data, p.size, codec)});
+        });
+    }
+    ~PacketCollector() { detach(); }
+    void detach() {
+        if (enc) {
+            enc->setPacketCallback({});
+            enc = nullptr;
+        }
+    }
+};
+
 static void testGdiSoftwarePipelineEncode() {
     constexpr int kWidth = 640;
     constexpr int kHeight = 360;
@@ -133,56 +157,54 @@ static void testGdiSoftwarePipelineEncode() {
     CHECK(selectSoftwareEncoder(kWidth, kHeight, VideoCodec::H264, kFps, kBitrate, impl, {"h264_mf_software"}, &failedErr) == nullptr);
 
     std::vector<uint8_t> nv12(static_cast<size_t>(kWidth * kHeight * 3 / 2), 0);
-    std::vector<CapturedPacket> packets;
-
-    auto onPacket = [&](const EncodedPacket& p) {
-        CHECK(p.data != nullptr && p.size > 0);
-        CapturedPacket cp{};
-        cp.key = p.key;
-        cp.pts = p.pts;
-        cp.size = p.size;
-        cp.nals = parseAnnexBNals(p.data, p.size);
-        packets.push_back(cp);
-    };
+    PacketCollector collector(*enc, VideoCodec::H264);
 
     const int stride = kWidth * 4;
     for (int i = 0; i < 6; ++i) {
         fillPatternBgra(static_cast<uint8_t*>(dibBits), stride, kWidth, kHeight, i);
         bgraToNv12Bt709(static_cast<const uint8_t*>(dibBits), stride, kWidth, kHeight, nv12.data());
         std::string encErr;
-        const bool ok = enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, onPacket, &encErr);
+        const bool ok = enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, &encErr);
         if (!ok) {
             std::fprintf(stderr, "encodeNv12 frame %d failed: %s\n", i, encErr.c_str());
         }
         CHECK(ok);
     }
+    CHECK(enc->waitPending(500));
 
-    CHECK(packets.size() >= 2);
-    CHECK(packets[0].key);
-    CHECK(packets[0].nals.hasSps);
-    CHECK(packets[0].nals.hasPps);
-    CHECK(packets[0].nals.hasIdr);
+    size_t beforeForceKey = 0;
+    {
+        std::lock_guard lk(collector.mu);
+        const auto& packets = collector.packets;
+        CHECK(packets.size() >= 2);
+        CHECK(packets[0].key);
+        CHECK(packets[0].nals.hasSps);
+        CHECK(packets[0].nals.hasPps);
+        CHECK(packets[0].nals.hasIdr);
 
-    bool sawPFrame = false;
-    for (size_t i = 1; i < packets.size(); ++i) {
-        if (!packets[i].key && packets[i].nals.hasNonIdr) {
-            sawPFrame = true;
-            break;
+        bool sawPFrame = false;
+        for (size_t i = 1; i < packets.size(); ++i) {
+            if (!packets[i].key && packets[i].nals.hasNonIdr) {
+                sawPFrame = true;
+                break;
+            }
         }
+        CHECK(sawPFrame);
+        beforeForceKey = packets.size();
     }
-    CHECK(sawPFrame);
 
-    const size_t beforeForceKey = packets.size();
     for (int i = 6; i < 10; ++i) {
         fillPatternBgra(static_cast<uint8_t*>(dibBits), stride, kWidth, kHeight, i);
         bgraToNv12Bt709(static_cast<const uint8_t*>(dibBits), stride, kWidth, kHeight, nv12.data());
         std::string encErr;
-        CHECK(enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 6, onPacket, &encErr));
+        CHECK(enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 6, &encErr));
     }
+    CHECK(enc->waitPending(500));
+    collector.detach();
 
     bool sawForcedIdr = false;
-    for (size_t i = beforeForceKey; i < packets.size(); ++i) {
-        if (packets[i].key && packets[i].nals.hasIdr) {
+    for (size_t i = beforeForceKey; i < collector.packets.size(); ++i) {
+        if (collector.packets[i].key && collector.packets[i].nals.hasIdr) {
             sawForcedIdr = true;
             break;
         }
@@ -211,16 +233,7 @@ static void testOddDimensionsSoftwarePipeline() {
     CHECK(enc != nullptr);
     CHECK(impl == "h264_mf_software");
 
-    std::vector<CapturedPacket> packets;
-    auto onPacket = [&](const EncodedPacket& p) {
-        CHECK(p.data != nullptr && p.size > 0);
-        CapturedPacket cp{};
-        cp.key = p.key;
-        cp.pts = p.pts;
-        cp.size = p.size;
-        cp.nals = parseAnnexBNals(p.data, p.size);
-        packets.push_back(cp);
-    };
+    PacketCollector collector(*enc, VideoCodec::H264);
 
     for (int i = 0; i < 4; ++i) {
         fillPatternBgra(bgra.data(), kStride, kSrcW, kSrcH, i + 10);
@@ -229,14 +242,16 @@ static void testOddDimensionsSoftwarePipeline() {
             CHECK(nv12[g] == 0xA5);
         }
         std::string encErr;
-        CHECK(enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, onPacket, &encErr));
+        CHECK(enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, &encErr));
     }
+    CHECK(enc->waitPending(500));
+    collector.detach();
 
-    CHECK(!packets.empty());
-    CHECK(packets[0].key);
-    CHECK(packets[0].nals.hasSps);
-    CHECK(packets[0].nals.hasPps);
-    CHECK(packets[0].nals.hasIdr);
+    CHECK(!collector.packets.empty());
+    CHECK(collector.packets[0].key);
+    CHECK(collector.packets[0].nals.hasSps);
+    CHECK(collector.packets[0].nals.hasPps);
+    CHECK(collector.packets[0].nals.hasIdr);
 }
 
 static void testNv12EncoderSelectionAndEncode() {
@@ -261,19 +276,46 @@ static void testNv12EncoderSelectionAndEncode() {
     }
     CHECK(h264Enc != nullptr);
 
-    std::vector<CapturedPacket> h264Packets;
-    auto onH264 = [&](const EncodedPacket& p) {
-        CHECK(p.data != nullptr && p.size > 0);
-        h264Packets.push_back({p.key, p.pts, p.size, parseAnnexBNals(p.data, p.size, VideoCodec::H264)});
-    };
-    for (int i = 0; i < 6; ++i) {
-        fillPatternBgra(bgra.data(), kStride, kWidth, kHeight, i + 20);
+    {
+        PacketCollector h264Collector(*h264Enc, VideoCodec::H264);
+        for (int i = 0; i < 6; ++i) {
+            fillPatternBgra(bgra.data(), kStride, kWidth, kHeight, i + 20);
+            bgraToNv12Bt709(bgra.data(), kStride, kWidth, kHeight, nv12.data());
+            std::string encErr;
+            CHECK(h264Enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, &encErr));
+        }
+        CHECK(h264Enc->waitPending(500));
+
+        // Isolated single-frame delivery during idle (no subsequent encode call).
+        size_t beforeIsolated = 0;
+        {
+            std::lock_guard lk(h264Collector.mu);
+            beforeIsolated = h264Collector.packets.size();
+        }
+        fillPatternBgra(bgra.data(), kStride, kWidth, kHeight, 99);
         bgraToNv12Bt709(bgra.data(), kStride, kWidth, kHeight, nv12.data());
-        std::string encErr;
-        CHECK(h264Enc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, onH264, &encErr));
+        std::string isoErr;
+        CHECK(h264Enc->encodeNv12(nv12.data(), 7 * 3000, false, &isoErr));
+        CHECK(h264Enc->waitPending(500));
+        h264Collector.detach();
+
+        CHECK(h264Collector.packets.size() > beforeIsolated);
+        CHECK(h264Collector.packets.size() >= 2);
+        CHECK(h264Collector.packets[0].key && h264Collector.packets[0].nals.hasSps &&
+              h264Collector.packets[0].nals.hasPps && h264Collector.packets[0].nals.hasIdr);
     }
-    CHECK(h264Packets.size() >= 2);
-    CHECK(h264Packets[0].key && h264Packets[0].nals.hasSps && h264Packets[0].nals.hasPps && h264Packets[0].nals.hasIdr);
+
+    // Safe teardown with pending output (no crash/hang on immediate destroy).
+    {
+        std::string tdImpl, tdErr;
+        auto tdEnc = selectNv12Encoder(kWidth, kHeight, VideoCodec::H264, kFps, kBitrate, tdImpl, {}, &tdErr, H264Profile::Baseline);
+        CHECK(tdEnc != nullptr);
+        PacketCollector tdCollector(*tdEnc, VideoCodec::H264);
+        fillPatternBgra(bgra.data(), kStride, kWidth, kHeight, 123);
+        bgraToNv12Bt709(bgra.data(), kStride, kWidth, kHeight, nv12.data());
+        CHECK(tdEnc->encodeNv12(nv12.data(), 0, true, &tdErr));
+        tdCollector.detach();
+    }
 
     // Excluding the chosen hardware H.264 backend should still fall back cleanly (eventually to h264_mf_software).
     if (impl != "h264_mf_software") {
@@ -299,38 +341,44 @@ static void testNv12EncoderSelectionAndEncode() {
         CHECK(hevcEnc != nullptr);
         CHECK(hevcImpl.rfind("hevc_mf", 0) == 0);
 
-        std::vector<CapturedPacket> hevcPackets;
-        auto onHevc = [&](const EncodedPacket& p) {
-            CHECK(p.data != nullptr && p.size > 0);
-            hevcPackets.push_back({p.key, p.pts, p.size, parseAnnexBNals(p.data, p.size, VideoCodec::H265)});
-        };
+        PacketCollector hevcCollector(*hevcEnc, VideoCodec::H265);
         for (int i = 0; i < 6; ++i) {
             fillPatternBgra(bgra.data(), kStride, kWidth, kHeight, i + 40);
             bgraToNv12Bt709(bgra.data(), kStride, kWidth, kHeight, nv12.data());
             std::string encErr;
-            CHECK(hevcEnc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, onHevc, &encErr));
+            CHECK(hevcEnc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 0, &encErr));
         }
-        CHECK(hevcPackets.size() >= 2);
-        CHECK(hevcPackets[0].key);
-        CHECK(hevcPackets[0].nals.hasVps && hevcPackets[0].nals.hasSps && hevcPackets[0].nals.hasPps && hevcPackets[0].nals.hasIdr);
-        bool sawNonKey = false;
-        for (size_t i = 1; i < hevcPackets.size(); ++i) {
-            if (!hevcPackets[i].key && hevcPackets[i].nals.hasNonIdr) {
-                sawNonKey = true;
-                break;
+        CHECK(hevcEnc->waitPending(500));
+
+        size_t beforeKey = 0;
+        {
+            std::lock_guard lk(hevcCollector.mu);
+            const auto& hevcPackets = hevcCollector.packets;
+            CHECK(hevcPackets.size() >= 2);
+            CHECK(hevcPackets[0].key);
+            CHECK(hevcPackets[0].nals.hasVps && hevcPackets[0].nals.hasSps && hevcPackets[0].nals.hasPps && hevcPackets[0].nals.hasIdr);
+            bool sawNonKey = false;
+            for (size_t i = 1; i < hevcPackets.size(); ++i) {
+                if (!hevcPackets[i].key && hevcPackets[i].nals.hasNonIdr) {
+                    sawNonKey = true;
+                    break;
+                }
             }
+            CHECK(sawNonKey);
+            beforeKey = hevcPackets.size();
         }
-        CHECK(sawNonKey);
-        const size_t beforeKey = hevcPackets.size();
         for (int i = 6; i < 10; ++i) {
             fillPatternBgra(bgra.data(), kStride, kWidth, kHeight, i + 40);
             bgraToNv12Bt709(bgra.data(), kStride, kWidth, kHeight, nv12.data());
             std::string encErr;
-            CHECK(hevcEnc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 6, onHevc, &encErr));
+            CHECK(hevcEnc->encodeNv12(nv12.data(), static_cast<int64_t>(i) * 3000, i == 6, &encErr));
         }
+        CHECK(hevcEnc->waitPending(500));
+        hevcCollector.detach();
+
         bool sawForcedKey = false;
-        for (size_t i = beforeKey; i < hevcPackets.size(); ++i) {
-            if (hevcPackets[i].key && hevcPackets[i].nals.hasIdr) {
+        for (size_t i = beforeKey; i < hevcCollector.packets.size(); ++i) {
+            if (hevcCollector.packets[i].key && hevcCollector.packets[i].nals.hasIdr) {
                 sawForcedKey = true;
                 break;
             }
@@ -351,6 +399,6 @@ int main() {
     testNv12EncoderSelectionAndEncode();
 
     if (SUCCEEDED(comHr)) CoUninitialize();
-    std::printf("PASS test_software_pipeline (%d checks)\n", g_checks);
+    std::printf("PASS test_software_pipeline (%d checks)\n", g_checks.load());
     return 0;
 }

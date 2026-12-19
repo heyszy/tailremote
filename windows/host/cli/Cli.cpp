@@ -1,6 +1,9 @@
 #include "Cli.h"
 #include "CliInternal.h"
 #include "DirectNetwork.h"
+#include "HttpClient.h"
+#include "I18n.h"
+#include "SettingsStore.h"
 #include "Tailnet.h"
 #include "WakeOnLAN.h"
 #include <windows.h>
@@ -13,12 +16,6 @@ namespace tv {
 namespace {
 using cli::fail;
 using cli::fetchStatus;
-
-struct Internet {
-    HINTERNET h = nullptr;
-    ~Internet() { if (h) WinHttpCloseHandle(h); }
-    operator HINTERNET() const { return h; }
-};
 
 std::string utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -57,35 +54,26 @@ bool isHostNotRunningError(DWORD err) {
 }
 
 HttpResult localApi(const wchar_t* method, const wchar_t* path, const std::string& body = {}, int receiveTimeoutMs = 3000) {
-    HttpResult res;
-    Internet http{WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0)};
-    if (!http) { res.winHttpError = GetLastError(); return res; }
-    WinHttpSetTimeouts(http, 1500, 1500, 2000, receiveTimeoutMs);
-    Internet conn{WinHttpConnect(http, L"127.0.0.1", 17581, 0)};
-    if (!conn) { res.winHttpError = GetLastError(); return res; }
-    Internet req{WinHttpOpenRequest(conn, method, path, nullptr, WINHTTP_NO_REFERER,
-                                    WINHTTP_DEFAULT_ACCEPT_TYPES, 0)};
-    if (!req) { res.winHttpError = GetLastError(); return res; }
-    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
-    const wchar_t* headers = body.empty()
+    std::wstring headers = body.empty()
         ? L"Origin: http://127.0.0.1:17581\r\n"
         : L"Origin: http://127.0.0.1:17581\r\nContent-Type: application/json\r\n";
-    if (!WinHttpSendRequest(req, headers, -1,
-                            body.empty() ? nullptr : const_cast<char*>(body.data()),
-                            DWORD(body.size()), DWORD(body.size()), 0) ||
-        !WinHttpReceiveResponse(req, nullptr)) {
-        res.winHttpError = GetLastError();
-        return res;
+    if (const std::string localKey = settings::readLocalKey(); !localKey.empty()) {
+        headers += settings::kLocalKeyHeaderW;
+        headers += L": ";
+        headers += i18n::toWide(localKey);
+        headers += L"\r\n";
     }
-    DWORD sz = sizeof(res.status);
-    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &res.status, &sz, nullptr);
-    char buf[4096];
-    DWORD n = 0;
-    while (WinHttpReadData(req, buf, sizeof(buf), &n) && n) {
-        res.body.append(buf, n);
-        if (res.body.size() > 1024 * 1024) break;
-    }
+    tv::http::RequestOptions opts;
+    opts.method = method;
+    opts.path = path;
+    opts.headers = headers.c_str();
+    opts.body = body;
+    opts.maxBytes = 1024 * 1024;
+    auto resp = tv::http::requestDirect(L"127.0.0.1", 17581, opts, 1500, 1500, 2000, receiveTimeoutMs);
+    HttpResult res;
+    res.status = resp.status;
+    res.winHttpError = resp.winHttpError;
+    res.body = std::move(resp.body);
     return res;
 }
 

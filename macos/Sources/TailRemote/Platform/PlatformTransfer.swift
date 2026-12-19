@@ -18,6 +18,8 @@ final class PlatformTransfer {
     nonisolated static let maxSegmentBytes = 255
     nonisolated static let maxTransferIdLength = 48
     private nonisolated static let clipboardFileTTL: TimeInterval = 24 * 60 * 60
+    private nonisolated static let concealedPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    private nonisolated static let transientPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     private var timer: Timer?
     var pasteboard: NSPasteboard = .general {
         didSet { lastChangeCount = pasteboard.changeCount }
@@ -58,8 +60,14 @@ final class PlatformTransfer {
         }
     }
 
+    private func isConcealedPasteboard(_ pb: NSPasteboard) -> Bool {
+        let types = pb.types ?? []
+        return types.contains(Self.concealedPasteboardType) || types.contains(Self.transientPasteboardType)
+    }
+
     func clipboardText() -> String {
-        guard let text = pasteboard.string(forType: .string),
+        guard !isConcealedPasteboard(pasteboard),
+              let text = pasteboard.string(forType: .string),
               text.utf8.count <= Self.maxClipboardTextBytes else { return "" }
         return text
     }
@@ -117,7 +125,7 @@ final class PlatformTransfer {
         var segments: [String] = []
         segments.reserveCapacity(rawSegments.count)
         for sub in rawSegments {
-            let seg = String(sub)
+            let seg = stripBidiControlChars(String(sub))
             if seg.isEmpty || seg == "." || seg == ".." || seg.utf8.count > maxSegmentBytes || seg.contains(":") {
                 return nil
             }
@@ -538,23 +546,48 @@ final class PlatformTransfer {
         guard current != lastChangeCount else { return }
         lastChangeCount = current
 
-        // Check for copied file URL first (Finder ⌘C).
+        // Check for copied file URLs first (Finder ⌘C).
+        if isConcealedPasteboard(pb) {
+            return
+        }
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           let first = urls.first {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), !isDir.boolValue,
-               let attrs = try? FileManager.default.attributesOfItem(atPath: first.path),
-               let size = attrs[.size] as? Int64, size > 0 {
-                let token = UUID().uuidString
-                let entry = DownloadEntry(url: first, name: first.lastPathComponent, size: size)
-                // Keep at most 8 recent download tokens in strict FIFO order.
-                while downloadOrder.count >= 8 {
-                    let oldest = downloadOrder.removeFirst()
-                    downloads.removeValue(forKey: oldest)
+           !urls.isEmpty {
+            let maxClipboardExportFiles = 16
+            let maxScanUrls = 64
+            let maxDownloadEntries = 64
+            var exported: [(token: String, entry: DownloadEntry)] = []
+            for url in urls.prefix(maxScanUrls) {
+                if exported.count >= maxClipboardExportFiles { break }
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                   let size = attrs[.size] as? Int64, size > 0 {
+                    let token = UUID().uuidString
+                    let entry = DownloadEntry(url: url, name: url.lastPathComponent, size: size)
+                    exported.append((token: token, entry: entry))
                 }
-                downloads[token] = entry
-                downloadOrder.append(token)
-                emit(["type": "clipboard-file", "name": entry.name, "size": entry.size, "token": token])
+            }
+            if let first = exported.first {
+                for item in exported {
+                    while downloadOrder.count >= maxDownloadEntries {
+                        let oldest = downloadOrder.removeFirst()
+                        downloads.removeValue(forKey: oldest)
+                    }
+                    downloads[item.token] = item.entry
+                    downloadOrder.append(item.token)
+                }
+                var payload: [String: Any] = [
+                    "type": "clipboard-file",
+                    "name": first.entry.name,
+                    "size": first.entry.size,
+                    "token": first.token,
+                ]
+                if exported.count > 1 {
+                    payload["files"] = exported.map { item -> [String: Any] in
+                        ["name": item.entry.name, "size": item.entry.size, "token": item.token]
+                    }
+                }
+                emit(payload)
                 return
             }
         }
@@ -603,9 +636,22 @@ final class PlatformTransfer {
         }
     }
 
-    private nonisolated static func sanitizeFilename(_ raw: String) -> String {
+    private nonisolated static func isBidiControlScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069:
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func stripBidiControlChars(_ s: String) -> String {
+        String(s.unicodeScalars.filter { !isBidiControlScalar($0) })
+    }
+
+    nonisolated static func sanitizeFilename(_ raw: String) -> String {
         let decoded = raw.removingPercentEncoding ?? raw
-        let base = URL(fileURLWithPath: decoded).lastPathComponent
+        let base = stripBidiControlChars(URL(fileURLWithPath: decoded).lastPathComponent)
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)

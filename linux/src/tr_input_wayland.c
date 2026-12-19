@@ -637,6 +637,58 @@ void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
     pthread_mutex_unlock(&in->lock);
 }
 
+void tr_input_magnify(tr_input_t *in, tr_magnify_phase_t phase,
+                      bool has_pos, double norm_x, double norm_y, double amount) {
+    if (!in) {
+        return;
+    }
+
+    pthread_mutex_lock(&in->lock);
+    tr_input_sync_events_locked(in, false, false);
+    bool need_flush = false;
+
+    if (phase == TR_MAGNIFY_END) {
+        if (tr_input_set_magnify_ctrl_locked(in, false)) {
+            need_flush = true;
+        }
+        in->magnify_active = false;
+    } else if (phase == TR_MAGNIFY_BEGIN || phase == TR_MAGNIFY_CHANGE) {
+        if (has_pos && isfinite(norm_x) && isfinite(norm_y) && in->vptr && in->display) {
+            if (norm_x < 0.0) norm_x = 0.0;
+            if (norm_x > 1.0) norm_x = 1.0;
+            if (norm_y < 0.0) norm_y = 0.0;
+            if (norm_y > 1.0) norm_y = 1.0;
+            const uint32_t x = (uint32_t)(norm_x * 65535.0 + 0.5);
+            const uint32_t y = (uint32_t)(norm_y * 65535.0 + 0.5);
+            zwlr_virtual_pointer_v1_motion_absolute(
+                in->vptr, tr_input_now_ms(), x, y, 65535u, 65535u);
+            zwlr_virtual_pointer_v1_frame(in->vptr);
+            need_flush = true;
+        }
+        in->magnify_active = true;
+        if (tr_input_set_magnify_ctrl_locked(in, true)) {
+            need_flush = true;
+        }
+        if (isfinite(amount) && amount != 0.0 && in->vptr && in->display) {
+            if (amount < -4.0) amount = -4.0;
+            if (amount >  4.0) amount =  4.0;
+            const double dy = -amount * 100.0;
+            const uint32_t ts = tr_input_now_ms();
+            zwlr_virtual_pointer_v1_axis_source(in->vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+            zwlr_virtual_pointer_v1_axis(in->vptr, ts,
+                                         WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                         wl_fixed_from_double(dy));
+            zwlr_virtual_pointer_v1_frame(in->vptr);
+            need_flush = true;
+        }
+    }
+
+    if (need_flush && in->display) {
+        wl_display_flush(in->display);
+    }
+    pthread_mutex_unlock(&in->lock);
+}
+
 void tr_input_release_all(tr_input_t *in) {
     if (!in) {
         return;
@@ -663,6 +715,14 @@ void tr_input_release_all(tr_input_t *in) {
         }
 
         if (in->vkbd) {
+            if (in->magnify_synth_ctrl) {
+                if (!tr_input_key_bitset_get(in->pressed_keys, TR_KEY_LEFTCTRL)) {
+                    zwp_virtual_keyboard_v1_key(
+                        in->vkbd, ts, TR_KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_RELEASED);
+                    need_flush = true;
+                }
+                in->magnify_synth_ctrl = false;
+            }
             for (uint32_t keycode = 0; keycode < 256u; ++keycode) {
                 if (tr_input_key_bitset_get(in->pressed_keys, keycode)) {
                     zwp_virtual_keyboard_v1_key(
@@ -685,6 +745,8 @@ void tr_input_release_all(tr_input_t *in) {
             wl_display_flush(in->display);
         }
     }
+    in->magnify_active = false;
+    in->magnify_synth_ctrl = false;
     pthread_mutex_unlock(&in->lock);
 }
 

@@ -1,4 +1,7 @@
+import Darwin
 import Foundation
+import os
+import Security
 
 /// TailRemote receives HTTPS signaling through a private Tailscale Serve route.
 /// The media socket is negotiated separately using the host's tailnet address.
@@ -11,17 +14,28 @@ struct TSAccess: Sendable {
     let url: URL
     let addresses: [String]
     let peers: [Node]
+    let online: Bool
+
+    init(url: URL, addresses: [String], peers: [Node], online: Bool = true) {
+        self.url = url
+        self.addresses = addresses
+        self.peers = peers
+        self.online = online
+    }
 
     struct AccessError: LocalizedError, Equatable {
         let errorDescription: String?
         let isTransient: Bool
+        let preservesRemoteOrigin: Bool
 
-        init(_ message: String, isTransient: Bool = false) {
+        init(_ message: String, isTransient: Bool = false, preservesRemoteOrigin: Bool = false) {
             self.errorDescription = message
             self.isTransient = isTransient
+            self.preservesRemoteOrigin = preservesRemoteOrigin
         }
 
-        static let reconnecting = AccessError("Tailscale is reconnecting...", isTransient: true)
+        static let reconnecting = AccessError("Tailscale is reconnecting...", isTransient: true, preservesRemoteOrigin: true)
+        static let reconnectingUnconfigured = AccessError("Tailscale is reconnecting...", isTransient: true, preservesRemoteOrigin: false)
         static let tunRequired = AccessError(
             "Tailscale userspace networking (TUN=false) is not supported. Enable Tailscale TUN mode (or use Tailscale.app), or use Direct Network."
         )
@@ -33,12 +47,17 @@ struct TSAccess: Sendable {
         let addresses: [String]
         let certDomains: [String]
         let peers: [Node]
+        let online: Bool
     }
 
     static let reconnectGraceDelay: Duration = .seconds(2)
 
     static func isTransientError(_ error: Error) -> Bool {
         (error as? AccessError)?.isTransient == true
+    }
+
+    static func preservesRemoteOriginOnError(_ error: Error) -> Bool {
+        (error as? AccessError)?.preservesRemoteOrigin == true
     }
 
     static func connect() async throws -> TSAccess {
@@ -53,15 +72,34 @@ struct TSAccess: Sendable {
         connect: () async throws -> TSAccess = { try await TSAccess.connect() },
         sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> TSAccess {
+        let access: TSAccess
         do {
-            return try await connect()
+            access = try await connect()
         } catch {
             guard wasConnected, isTransientError(error) else {
                 throw error
             }
             try await sleep(graceDelay)
-            return try await connect()
+            do {
+                return try await connect()
+            } catch let retryError {
+                if !preservesRemoteOriginOnError(error),
+                   let accessError = retryError as? AccessError,
+                   accessError.preservesRemoteOrigin {
+                    throw AccessError(
+                        accessError.errorDescription ?? "Tailscale is reconnecting...",
+                        isTransient: accessError.isTransient,
+                        preservesRemoteOrigin: false
+                    )
+                }
+                throw retryError
+            }
         }
+        guard wasConnected, !access.online else {
+            return access
+        }
+        try await sleep(graceDelay)
+        return try await connect()
     }
 
     struct Node: Sendable {
@@ -153,8 +191,85 @@ struct TSAccess: Sendable {
         "/usr/local/bin/tailscale"
     ]
 
+    private static let executableCache = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static let tailscaleTeamID = "W5364U7YZB"
+    private static let adminGroupID: gid_t = 80
+
+    private static func canonicalPath(_ path: String) -> String? {
+        guard let cstr = Darwin.realpath(path, nil) else { return nil }
+        defer { free(cstr) }
+        return String(cString: cstr)
+    }
+
+    private static func hasTrustedParentDirectories(for path: String, uid: uid_t) -> Bool {
+        let rawDir = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        guard var dir = canonicalPath(rawDir) else { return false }
+        while !dir.isEmpty {
+            var st = stat()
+            guard Darwin.lstat(dir, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR,
+                  st.st_uid == 0 || st.st_uid == uid,
+                  (st.st_mode & 0o002) == 0 else {
+                return false
+            }
+            if (st.st_mode & 0o020) != 0 && st.st_gid != 0 && st.st_gid != adminGroupID {
+                return false
+            }
+            if dir == "/" { break }
+            let parent = URL(fileURLWithPath: dir).deletingLastPathComponent().path
+            if parent == dir { break }
+            dir = parent
+        }
+        return true
+    }
+
+    private static func hasValidTailscaleAppSignature(at path: String) -> Bool {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return false
+        }
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+              let req = requirement,
+              SecStaticCodeCheckValidity(code, [], req) == errSecSuccess else {
+            return false
+        }
+        var infoRef: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef) == errSecSuccess,
+              let info = infoRef as? [String: Any],
+              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String else {
+            return false
+        }
+        return teamID == tailscaleTeamID
+    }
+
+    static func isTrustedExecutable(at path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let uid = geteuid()
+        guard hasTrustedParentDirectories(for: path, uid: uid),
+              let resolved = canonicalPath(path) else {
+            return false
+        }
+        var st = stat()
+        guard Darwin.lstat(resolved, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == 0 || st.st_uid == uid,
+              (st.st_mode & 0o111) != 0,
+              (st.st_mode & 0o022) == 0 else {
+            return false
+        }
+        guard hasTrustedParentDirectories(for: resolved, uid: uid) else { return false }
+        if path.hasPrefix("/Applications/Tailscale.app/") ||
+           path.hasPrefix("/Applications/Tailscale.localized/Tailscale.app/") {
+            return hasValidTailscaleAppSignature(at: resolved)
+        }
+        return true
+    }
+
     static func resolveExecutable(candidates: [String] = defaultCandidatePaths) throws -> String {
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            guard isTrustedExecutable(at: path) else { continue }
             if (try? run(path, ["--version"])) != nil {
                 return path
             }
@@ -162,8 +277,28 @@ struct TSAccess: Sendable {
         throw AccessError("Connect Tailscale to continue.")
     }
 
+    static func cachedExecutable(candidates: [String] = defaultCandidatePaths) throws -> String {
+        if let cached = executableCache.withLock({ $0 }),
+           candidates.contains(cached),
+           FileManager.default.isExecutableFile(atPath: cached),
+           isTrustedExecutable(at: cached) {
+            return cached
+        }
+        let resolved = try resolveExecutable(candidates: candidates)
+        executableCache.withLock { $0 = resolved }
+        return resolved
+    }
+
+    static func invalidateCachedExecutable(_ path: String? = nil) {
+        executableCache.withLock { cached in
+            if path == nil || cached == path {
+                cached = nil
+            }
+        }
+    }
+
     private static func executable() throws -> String {
-        try resolveExecutable()
+        try cachedExecutable()
     }
 
     private static func status(_ cli: String) throws -> State {
@@ -266,7 +401,7 @@ struct TSAccess: Sendable {
         }
     }
 
-    static func validateStatus(data: Data) throws -> ValidatedStatus {
+    static func validateStatus(data: Data, allowOfflineSelf: Bool = false) throws -> ValidatedStatus {
         let state = try State(data: data)
         if state.BackendState == "Starting" {
             throw AccessError.reconnecting
@@ -281,10 +416,11 @@ struct TSAccess: Sendable {
               !addresses.isEmpty, let url = node.url, let host = url.host else {
             throw AccessError("A Tailscale address and DNS name are required for HTTPS.")
         }
-        guard node.Online else {
+        guard node.Online || allowOfflineSelf else {
             throw AccessError.reconnecting
         }
-        guard let certDomains = state.CertDomains, !certDomains.isEmpty else {
+        let certDomains = state.CertDomains ?? []
+        if node.Online && certDomains.isEmpty {
             throw AccessError("Enable MagicDNS and HTTPS Certificates in your Tailscale Admin Console (https://login.tailscale.com/admin/dns).")
         }
         return ValidatedStatus(
@@ -292,7 +428,8 @@ struct TSAccess: Sendable {
             host: host,
             addresses: addresses,
             certDomains: certDomains,
-            peers: Array((state.Peer ?? [:]).values)
+            peers: Array((state.Peer ?? [:]).values),
+            online: node.Online
         )
     }
 
@@ -375,16 +512,27 @@ struct TSAccess: Sendable {
     }
 
     static func configure(cli: String) throws -> TSAccess {
-        let validated = try validateStatus(data: run(cli, ["status", "--json"]))
+        let validated = try validateStatus(data: run(cli, ["status", "--json"]), allowOfflineSelf: true)
         let authority = "\(validated.host):\(remotePort)"
         let config = try JSONObject.decode(run(cli, ["serve", "status", "--json"]))
         if try evaluateServeConfig(config, authority: authority) == .needsConfigure {
-            _ = try run(cli, ["serve", "--bg", "--https=\(remotePort)", localURL.absoluteString])
+            guard validated.online else {
+                throw AccessError.reconnectingUnconfigured
+            }
+            _ = try run(
+                cli,
+                ["serve", "--bg", "--https=\(remotePort)", localURL.absoluteString],
+                preservesRemoteOriginOnFailure: false
+            )
         }
-        return TSAccess(url: validated.url, addresses: validated.addresses, peers: validated.peers)
+        return TSAccess(url: validated.url, addresses: validated.addresses, peers: validated.peers, online: validated.online)
     }
 
-    private static func run(_ executable: String, _ arguments: [String]) throws -> Data {
+    private static func run(
+        _ executable: String,
+        _ arguments: [String],
+        preservesRemoteOriginOnFailure: Bool = true
+    ) throws -> Data {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: executable)
         task.arguments = arguments
@@ -398,7 +546,12 @@ struct TSAccess: Sendable {
         // Status is JSON; Tailscale can write version warnings to stderr.
         let errors = Pipe()
         task.standardError = errors
-        try task.run()
+        do {
+            try task.run()
+        } catch {
+            invalidateCachedExecutable(executable)
+            throw error
+        }
         // Drain stdout and stderr concurrently.
         let errBox = LockedData()
         let errDone = DispatchSemaphore(value: 0)
@@ -411,8 +564,13 @@ struct TSAccess: Sendable {
         let detail = errBox.get()
         task.waitUntilExit()
         guard task.terminationStatus == 0 else {
+            invalidateCachedExecutable(executable)
             let message = String(decoding: detail + output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AccessError(message.isEmpty ? "Tailscale exited with code \(task.terminationStatus)." : message, isTransient: true)
+            throw AccessError(
+                message.isEmpty ? "Tailscale exited with code \(task.terminationStatus)." : message,
+                isTransient: true,
+                preservesRemoteOrigin: preservesRemoteOriginOnFailure
+            )
         }
         return output
     }

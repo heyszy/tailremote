@@ -63,6 +63,26 @@ final class HubViewModel {
     private let onPeersUpdated: ([DesktopPeer]) -> Void
     private let readRecent: () -> [String: String]
 
+    struct ServiceHooks {
+        var launchAtLoginStatus: @MainActor () -> SMAppService.Status = { SMAppService.mainApp.status }
+        var setLaunchAtLogin: @MainActor (Bool) async throws -> Void = { enabled in
+            if enabled { try SMAppService.mainApp.register() }
+            else { try await SMAppService.mainApp.unregister() }
+        }
+        var lockScreenStatus: @MainActor () -> SMAppService.Status = { PrivilegedDaemonService.service.status }
+        var setLockScreen: @MainActor (Bool) throws -> Void = { try PrivilegedDaemonService.setEnabled($0) }
+        var openLoginItemsSettings: @MainActor () -> Void = { SMAppService.openSystemSettingsLoginItems() }
+        var presentError: @MainActor (
+            _ tag: String,
+            _ title: String,
+            _ summary: String,
+            _ context: String,
+            _ rawError: String,
+            _ status: String
+        ) -> Void = NonModalAlert.presentError
+    }
+    var serviceHooks = ServiceHooks()
+
     var onChange: ((HubState) -> Void)?
     private var batchDepth = 0
     private var pendingChange = false
@@ -277,8 +297,8 @@ final class HubViewModel {
             let perms = PlatformPermissions.status()
             screenRecording = perms["screen"] ?? false
             accessibility = perms["control"] ?? false
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-            lockScreenAccess = PrivilegedDaemonService.isEnabled
+            launchAtLogin = serviceHooks.launchAtLoginStatus() == .enabled
+            lockScreenAccess = serviceHooks.lockScreenStatus() == .enabled
             let prevConnections = connections
             connections = host.media.sessionCount
             if prevConnections == 0 && connections > 0 {
@@ -529,28 +549,111 @@ final class HubViewModel {
         refreshLocal()
     }
 
+    @MainActor
+    private enum ServiceSetting {
+        case launchAtLogin
+        case remoteUnlock
+
+        var logLabel: String {
+            self == .launchAtLogin ? "TailRemote login item" : "TailRemote daemon"
+        }
+        var alertTag: String {
+            self == .launchAtLogin ? "launch-at-login-error" : "remote-unlock-error"
+        }
+        var alertTitleKey: String {
+            self == .launchAtLogin ? "alert.launchAtLoginFailed" : "alert.remoteUnlockFailed"
+        }
+        var alertSummaryKey: String {
+            self == .launchAtLogin ? "alert.launchAtLoginSummary" : "alert.remoteUnlockSummary"
+        }
+        var aiContext: String {
+            self == .launchAtLogin ? "Launch at Login (SMAppService.mainApp)" : "Remote Unlock (SMAppService.daemon)"
+        }
+        var extraStatus: String {
+            self == .launchAtLogin ? "" : ", plist=\(PrivilegedDaemonService.plistName)"
+        }
+    }
+
+    static func serviceStatusName(_ status: SMAppService.Status) -> String {
+        switch status {
+        case .notRegistered: return "notRegistered"
+        case .enabled: return "enabled"
+        case .requiresApproval: return "requiresApproval"
+        case .notFound: return "notFound"
+        @unknown default: return "unknown(\(status.rawValue))"
+        }
+    }
+
+    private func handleServiceToggleResult(
+        _ setting: ServiceSetting,
+        enabled: Bool,
+        error: Error?,
+        status: SMAppService.Status
+    ) {
+        let statusName = Self.serviceStatusName(status)
+        let inApplications = Bundle.main.bundleURL.standardizedFileURL.path.hasPrefix("/Applications/")
+        let diagStatus = "action=\(enabled ? "enable" : "disable"), status=\(statusName), inApplications=\(inApplications)\(setting.extraStatus)"
+        let needsApproval = enabled && status == .requiresApproval
+
+        if error != nil || needsApproval {
+            if let error {
+                NSLog("%@: %@", setting.logLabel, error.localizedDescription)
+            }
+            if needsApproval {
+                serviceHooks.openLoginItemsSettings()
+            }
+            let rawError: String
+            if let error {
+                let nsError = error as NSError
+                rawError = "\(nsError.domain) (\(nsError.code)): \(error.localizedDescription)"
+            } else {
+                rawError = "SMAppService requires user approval in System Settings (status=requiresApproval)"
+            }
+            serviceHooks.presentError(
+                setting.alertTag,
+                AppLanguage.t(setting.alertTitleKey),
+                AppLanguage.t(needsApproval ? "alert.loginItemRequiresApproval" : setting.alertSummaryKey),
+                setting.aiContext,
+                rawError,
+                diagStatus
+            )
+        }
+        refreshLocal()
+    }
+
     func setLaunchAtLogin(_ enabled: Bool) {
         Task { [weak self] in
             guard let self else { return }
+            var caught: Error?
             do {
-                if enabled { try SMAppService.mainApp.register() }
-                else { try await SMAppService.mainApp.unregister() }
+                try await self.serviceHooks.setLaunchAtLogin(enabled)
             } catch {
-                NSLog("TailRemote login item: %@", error.localizedDescription)
+                caught = error
             }
-            self.refreshLocal()
+            self.handleServiceToggleResult(
+                .launchAtLogin,
+                enabled: enabled,
+                error: caught,
+                status: self.serviceHooks.launchAtLoginStatus()
+            )
         }
     }
 
     func setLockScreenAccess(_ enabled: Bool) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            var caught: Error?
             do {
-                try PrivilegedDaemonService.setEnabled(enabled)
+                try self.serviceHooks.setLockScreen(enabled)
             } catch {
-                NSLog("TailRemote daemon: %@", error.localizedDescription)
+                caught = error
             }
-            self.refreshLocal()
+            self.handleServiceToggleResult(
+                .remoteUnlock,
+                enabled: enabled,
+                error: caught,
+                status: self.serviceHooks.lockScreenStatus()
+            )
         }
     }
 

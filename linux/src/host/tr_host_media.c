@@ -150,6 +150,7 @@ static void on_rtc_connected(void *userdata) {
     pthread_mutex_lock(&s->host->mu);
     tr_host_refresh_idle_inhibit_locked(s->host);
     pthread_mutex_unlock(&s->host->mu);
+    tr_host_sync_sleep_inhibit(s->host);
 }
 
 static void on_rtc_disconnected(void *userdata) {
@@ -170,6 +171,7 @@ static void on_rtc_disconnected(void *userdata) {
     pthread_mutex_lock(&s->host->mu);
     tr_host_refresh_idle_inhibit_locked(s->host);
     pthread_mutex_unlock(&s->host->mu);
+    tr_host_sync_sleep_inhibit(s->host);
 }
 
 static void on_rtc_request_keyframe(void *userdata) {
@@ -233,6 +235,23 @@ static void handle_json_input(tr_session_t *s, const char *data, size_t len) {
         double dx = tr_jv_num(tr_jv_get(root, "dx"), 0.0);
         double dy = tr_jv_num(tr_jv_get(root, "dy"), 0.0);
         tr_input_mouse_wheel(in, dx, dy);
+    } else if (strcmp(type, "magnify") == 0 && in) {
+        const char *phase_str = tr_jv_str(tr_jv_get(root, "phase"), "");
+        tr_magnify_phase_t phase;
+        if (strcmp(phase_str, "begin") == 0) phase = TR_MAGNIFY_BEGIN;
+        else if (strcmp(phase_str, "change") == 0) phase = TR_MAGNIFY_CHANGE;
+        else if (strcmp(phase_str, "end") == 0) phase = TR_MAGNIFY_END;
+        else {
+            tr_json_free(root);
+            return;
+        }
+        const tr_jv_t *jx = tr_jv_get(root, "x");
+        const tr_jv_t *jy = tr_jv_get(root, "y");
+        bool has_pos = tr_jv_is_num(jx) && tr_jv_is_num(jy);
+        double x = has_pos ? tr_jv_num(jx, 0.5) : 0.5;
+        double y = has_pos ? tr_jv_num(jy, 0.5) : 0.5;
+        double amount = tr_jv_num(tr_jv_get(root, "amount"), 0.0);
+        tr_input_magnify(in, phase, has_pos, x, y, amount);
     } else if (strcmp(type, "key") == 0 && in) {
         const char *action = tr_jv_str(tr_jv_get(root, "action"), "");
         const char *code = tr_jv_str(tr_jv_get(root, "code"), "");

@@ -155,11 +155,12 @@ extension HostHTTPServerTests {
         try await withServer(
             downloadLookup: { token in token == "bench" ? (downloadURL, "bench.bin") : nil },
             pacer: pacer
-        ) { _, benchPort in
+        ) { benchServer, benchPort in
             let benchOrigin = "http://127.0.0.1:\(benchPort)"
 
             let config = URLSessionConfiguration.ephemeral
             config.httpMaximumConnectionsPerHost = 8
+            config.httpAdditionalHeaders = [LocalKeyStore.headerName: benchServer.localKey]
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
 
@@ -261,7 +262,7 @@ extension HostHTTPServerTests {
         try await withServer(
             downloadLookup: { token in token == "stress" ? (downloadURL, "stress.bin") : nil },
             pacer: pacer
-        ) { _, stressPort in
+        ) { stressServer, stressPort in
             let stressOrigin = "http://127.0.0.1:\(stressPort)"
 
             let chunkSize = 1024 * 1024 // 1 MB per stream (6 MB total across 6 concurrent streams)
@@ -273,6 +274,7 @@ extension HostHTTPServerTests {
 
             let config = URLSessionConfiguration.ephemeral
             config.httpMaximumConnectionsPerHost = 12
+            config.httpAdditionalHeaders = [LocalKeyStore.headerName: stressServer.localKey]
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
 
@@ -353,7 +355,7 @@ extension HostHTTPServerTests {
         ) { stopServer, stopPort in
             let client = try TCPClient(port: stopPort)
             defer { client.close() }
-            try client.write("GET /api/files/download?token=stoptest HTTP/1.1\r\nHost: 127.0.0.1:\(stopPort)\r\n\r\n")
+            try client.write("GET /api/files/download?token=stoptest HTTP/1.1\r\nHost: 127.0.0.1:\(stopPort)\r\n\(LocalKeyStore.headerName): \(stopServer.localKey)\r\n\r\n")
             XCTAssertTrue(client.readable(milliseconds: 1000))
             XCTAssertEqual(try client.response(head: true).status, 200)
             // Give the server task a moment to enter pacer.pace(bytes:).

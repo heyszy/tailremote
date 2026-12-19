@@ -125,6 +125,7 @@ final class UpdaterMenuTests: XCTestCase {
 
     override func tearDown() async throws {
         StubUpdaterURLProtocol.installHandler(nil)
+        NonModalAlert.dismiss(tag: "update-available")
         delegate?.mainWindow?.window?.close()
         for window in NSApp.windows where !initialWindowIDs.contains(ObjectIdentifier(window)) {
             if window.level == .floating {
@@ -330,6 +331,28 @@ final class UpdaterMenuTests: XCTestCase {
         try clickMenuItem(titled: AppLanguage.t("menu.updateAvailable", ["version": version]))
 
         XCTAssertTrue(delegate.mainWindow?.window?.isVisible == true)
+        let alert = try XCTUnwrap(NonModalAlert.activeAlert(tag: "update-available"))
+        XCTAssertEqual(alert.messageText, AppLanguage.t("update.availableTitle", ["version": version]))
+        XCTAssertEqual(alert.informativeText, "Test release notes")
+        XCTAssertEqual(alert.buttons.map(\.title), [AppLanguage.t("update.now"), AppLanguage.t("update.later")])
+        XCTAssertEqual(updater.availableRelease?.version, version)
+
+        // Clicking a second time while visible must not create a duplicate alert.
+        try clickMenuItem(titled: AppLanguage.t("menu.updateAvailable", ["version": version]))
+        XCTAssertTrue(NonModalAlert.activeAlert(tag: "update-available") === alert)
+
+        // Clicking Later dismisses the alert and keeps the update icon intact.
+        XCTAssertTrue(NonModalAlert.clickButton(tag: "update-available", index: 1))
+        XCTAssertNil(NonModalAlert.activeAlert(tag: "update-available"))
+        XCTAssertEqual(updater.availableRelease?.version, version)
+        XCTAssertTrue(hubViewController?.currentFooterUpdateView is HubActionControl)
+
+        // Reopen via footer icon and confirm Update Now to start download.
+        let footerBtn = try XCTUnwrap(hubViewController?.currentFooterUpdateView as? HubActionControl)
+        footerBtn.onClick?()
+        XCTAssertNotNil(NonModalAlert.activeAlert(tag: "update-available"))
+        XCTAssertTrue(NonModalAlert.clickButton(tag: "update-available", index: 0))
+
         if case .downloading(let activeVersion, _) = updater.state {
             XCTAssertEqual(activeVersion, version)
         } else {
@@ -427,6 +450,7 @@ final class UpdaterMenuTests: XCTestCase {
 
         await updater.checkForUpdates(manual: false, showAlerts: false)
         try clickMenuItem(titled: AppLanguage.t("menu.updateAvailable", ["version": version]))
+        XCTAssertTrue(NonModalAlert.clickButton(tag: "update-available", index: 0))
         let started = await waitUntil { downloadStarted.value }
         XCTAssertTrue(started, "Expected download to start")
 

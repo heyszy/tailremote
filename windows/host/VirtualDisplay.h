@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tv::vdd {
@@ -19,10 +20,20 @@ struct InstallResult {
     bool ok = false;
     bool cancelled = false;
     std::string error;
+    std::string detail;
 };
 
+// Returns true if the URL uses HTTPS on an approved VDD mirror host.
+bool isApprovedVddMirrorUrl(std::string_view url);
+
+// Merges approved HTTPS mirror URLs from manifest JSON while keeping the pinned SHA-256 hash.
+DriverSpec mergeRemoteDriverManifest(const DriverSpec& pinned, std::string_view manifestJson);
+
+// Returns the compiled-in pinned driver specification.
+DriverSpec pinnedDriverSpec();
+
 // Returns pinned 26.12.3 spec for Windows x64,
-// optionally overridden by https://updates.tailremote.com/latest.json drivers section.
+// with approved HTTPS mirror URLs optionally updated from https://updates.tailremote.com/latest.json.
 DriverSpec resolveDriverSpec();
 
 // Queries the Virtual Display Driver (Root\MttVDD) device state.

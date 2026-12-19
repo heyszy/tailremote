@@ -1,6 +1,7 @@
 #include "tr_panel_state.h"
 #include "tr_capture.h"
 #include "tr_json.h"
+#include "tr_settings.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -183,7 +184,13 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
         return false;
     }
 
-    char req[1024];
+    char local_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    char local_hdr[128] = {0};
+    if (tr_settings_read_local_key(local_key, sizeof(local_key))) {
+        snprintf(local_hdr, sizeof(local_hdr), "%s: %s\r\n", TR_LOCAL_KEY_HEADER, local_key);
+    }
+
+    char req[1280];
     int rlen = 0;
     if (json_body) {
         size_t blen = strlen(json_body);
@@ -191,16 +198,18 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
                         "%s %s HTTP/1.1\r\n"
                         "Host: 127.0.0.1:%u\r\n"
                         "Origin: http://127.0.0.1:%u\r\n"
+                        "%s"
                         "Content-Type: application/json\r\n"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n\r\n%s",
-                        method, path, (unsigned)port, (unsigned)port, blen, json_body);
+                        method, path, (unsigned)port, (unsigned)port, local_hdr, blen, json_body);
     } else {
         rlen = snprintf(req, sizeof(req),
                         "%s %s HTTP/1.1\r\n"
                         "Host: 127.0.0.1:%u\r\n"
+                        "%s"
                         "Connection: close\r\n\r\n",
-                        method, path, (unsigned)port);
+                        method, path, (unsigned)port, local_hdr);
     }
     if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
         send(fd, req, (size_t)rlen, MSG_NOSIGNAL) != rlen) {
@@ -390,6 +399,24 @@ static void populate_mock_peers(tr_panel_state_t *st) {
     st->peers[2].last_seen_epoch = (int64_t)time(NULL) - 7200;
 }
 
+void tr_panel_init_state_defaults(tr_panel_state_t *st) {
+    if (!st) return;
+    if (!st->version[0]) {
+        snprintf(st->version, sizeof(st->version), "%s", TAILREMOTE_VERSION);
+    }
+    if (st->direct_port == 0) {
+        st->direct_port = 7444;
+    }
+    if (!st->hostname[0]) {
+        char hbuf[128] = { 0 };
+        if (gethostname(hbuf, sizeof(hbuf) - 1) == 0 && hbuf[0]) {
+            snprintf(st->hostname, sizeof(st->hostname), "%s", hbuf);
+        } else {
+            snprintf(st->hostname, sizeof(st->hostname), "linux-host");
+        }
+    }
+}
+
 void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode) {
     if (!st->version[0]) {
         snprintf(st->version, sizeof(st->version), "%s", TAILREMOTE_VERSION);
@@ -422,7 +449,7 @@ void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool 
 
     if (fuzz_mode) {
         if (st->peer_count == 0) populate_mock_peers(st);
-    } else {
+    } else if (!st->host_running || !st->hostname[0] || !st->url[0]) {
         /* Query live Tailscale status for fallback URL/hostname */
         tr_ts_status_t ts;
         if (tr_tailscale_query(&ts, TR_TS_DEFAULT_HTTPS_PORT) == 0) {
@@ -437,17 +464,57 @@ void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool 
         }
     }
 
-    if (!st->hostname[0]) {
-        char hbuf[128] = { 0 };
-        if (gethostname(hbuf, sizeof(hbuf) - 1) == 0 && hbuf[0]) {
-            snprintf(st->hostname, sizeof(st->hostname), "%s", hbuf);
-        } else {
-            snprintf(st->hostname, sizeof(st->hostname), "linux-host");
-        }
-    }
-
+    tr_panel_init_state_defaults(st);
     update_qr_cache(st);
     tr_panel_update_direct_url_and_qr(st);
+}
+
+void tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *src) {
+    if (!dst || !src) return;
+
+    if (src->hostname[0]) snprintf(dst->hostname, sizeof(dst->hostname), "%s", src->hostname);
+    if (src->url[0]) snprintf(dst->url, sizeof(dst->url), "%s", src->url);
+    if (src->version[0]) snprintf(dst->version, sizeof(dst->version), "%s", src->version);
+    snprintf(dst->network_error, sizeof(dst->network_error), "%s", src->network_error);
+
+    dst->host_running = src->host_running;
+    dst->display_count = src->display_count;
+    dst->launch_at_login = src->launch_at_login;
+
+    if (src->host_running) {
+        dst->host_port = src->host_port;
+        dst->active_sessions = src->active_sessions;
+        dst->direct_enabled = src->direct_enabled;
+        dst->direct_port = src->direct_port;
+        snprintf(dst->direct_token, sizeof(dst->direct_token), "%s", src->direct_token);
+        snprintf(dst->direct_error, sizeof(dst->direct_error), "%s", src->direct_error);
+
+        dst->incoming_ip_count = src->incoming_ip_count;
+        memcpy(dst->incoming_ips, src->incoming_ips, sizeof(dst->incoming_ips));
+
+        dst->update_available = src->update_available;
+        snprintf(dst->update_latest, sizeof(dst->update_latest), "%s", src->update_latest);
+        snprintf(dst->update_notes, sizeof(dst->update_notes), "%s", src->update_notes);
+        snprintf(dst->update_release_url, sizeof(dst->update_release_url), "%s", src->update_release_url);
+        snprintf(dst->update_pkg_url, sizeof(dst->update_pkg_url), "%s", src->update_pkg_url);
+    }
+
+    dst->direct_addr_count = src->direct_addr_count;
+    memcpy(dst->direct_addrs, src->direct_addrs, sizeof(dst->direct_addrs));
+    if (dst->direct_addr_index >= dst->direct_addr_count) {
+        dst->direct_addr_index = 0;
+    }
+
+    if (dst->peer_count == 0 && src->peer_count > 0) {
+        size_t n = src->peer_count <= TR_TS_MAX_PEERS ? src->peer_count : TR_TS_MAX_PEERS;
+        memcpy(dst->peers, src->peers, n * sizeof(dst->peers[0]));
+        dst->peer_count = n;
+    }
+
+    tr_panel_init_state_defaults(dst);
+    tr_panel_sync_peer_incoming_flags(dst);
+    update_qr_cache(dst);
+    tr_panel_update_direct_url_and_qr(dst);
 }
 
 void tr_panel_populate_preview_state(tr_panel_state_t *st) {

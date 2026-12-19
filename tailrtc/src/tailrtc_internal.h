@@ -94,6 +94,7 @@ typedef struct tailrtc_sdp_offer_s {
     uint8_t rtx_pt;  /* 0 if RTX not offered for selected video_pt */
     char h264_profile_level_id[16];
     int h264_packetization_mode;
+    int h265_profile_id;
     char video_fmtp[128]; /* raw fmtp for H.265 (or H.264) */
 
     int rtcp_mux;
@@ -148,6 +149,7 @@ typedef struct tailrtc_sdp_answer_params_s {
 
 int tailrtc_sdp_parse_offer(const char *sdp, tailrtc_sdp_offer_t *out);
 int tailrtc_sdp_parse_offer_ex(const char *sdp, const char *preferred_codec, tailrtc_sdp_offer_t *out);
+int tailrtc_sdp_audio_send_enabled(const tailrtc_sdp_offer_t *offer);
 int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                                 char *out_buf,
                                 size_t out_cap);
@@ -422,12 +424,19 @@ int tailrtc_sctp_is_established(const tailrtc_sctp_t *sctp);
 int tailrtc_sctp_is_dc_open(const tailrtc_sctp_t *sctp);
 
 /* ---- Session internal state & cross-module declarations ---- */
-#define TAILRTC_STUN_TX_RING 32u
+#define TAILRTC_STUN_TX_RING 128u
+#define TAILRTC_MAX_PENDING_PEERS 8u
 #define TAILRTC_HISTORY_SLOTS 2048u
 #define TAILRTC_HISTORY_MASK  (TAILRTC_HISTORY_SLOTS - 1u)
 #define TAILRTC_AUDIO_RING_SLOTS 64u
 #define TAILRTC_AUDIO_RING_MASK  (TAILRTC_AUDIO_RING_SLOTS - 1u)
 #define TAILRTC_AUDIO_SLOT_MAX   512u
+
+typedef struct tailrtc_pending_peer_s {
+    struct sockaddr_storage addr;
+    socklen_t len;
+    int verified;
+} tailrtc_pending_peer_t;
 
 typedef struct tailrtc_audio_slot_s {
     _Alignas(4) uint8_t data[TAILRTC_AUDIO_SLOT_MAX];
@@ -462,6 +471,7 @@ struct tailrtc_s {
     char local_ufrag[16];
     char local_pwd[32];
     char preferred_codec[16];
+    int prefer_h265_main10;
     uint64_t ice_tie_breaker;
     uint32_t video_ssrc;
     uint32_t rtx_ssrc;
@@ -483,9 +493,9 @@ struct tailrtc_s {
     socklen_t remote_addr_len;
     int has_remote_addr;
     int remote_nominated;
-    struct sockaddr_storage pending_remote_addr;
-    socklen_t pending_remote_addr_len;
-    int has_pending_remote_addr;
+    tailrtc_pending_peer_t pending_peers[TAILRTC_MAX_PENDING_PEERS];
+    size_t pending_peer_count;
+    int dtls_rx_seen;
     uint64_t last_consent_ms;
 
     tailrtc_dtls_t *dtls;
@@ -574,6 +584,7 @@ struct tailrtc_s {
     uint8_t negotiated_twcc_ext_id;
     char negotiated_profile_level_id[16];
     char negotiated_fmtp[128];
+    int negotiated_h265_profile_id;
 };
 
 /* Crypto helpers (tailrtc_crypto.c) */

@@ -59,7 +59,30 @@ typedef enum {
     VAConfigAttribEncMaxRefFrames   = 13,
     VAConfigAttribMaxPictureWidth   = 18,
     VAConfigAttribMaxPictureHeight  = 19,
+    VAConfigAttribEncHEVCFeatures   = 50,
+    VAConfigAttribEncHEVCBlockSizes = 51,
 } VAConfigAttribType;
+
+typedef union _VAConfigAttribValEncHEVCBlockSizes {
+    struct {
+        uint32_t log2_max_coding_tree_block_size_minus3    : 2;
+        uint32_t log2_min_coding_tree_block_size_minus3    : 2;
+        uint32_t log2_min_luma_coding_block_size_minus3    : 2;
+        uint32_t log2_max_luma_transform_block_size_minus2 : 2;
+        uint32_t log2_min_luma_transform_block_size_minus2 : 2;
+        uint32_t max_max_transform_hierarchy_depth_inter   : 2;
+        uint32_t min_max_transform_hierarchy_depth_inter   : 2;
+        uint32_t max_max_transform_hierarchy_depth_intra   : 2;
+        uint32_t min_max_transform_hierarchy_depth_intra   : 2;
+        uint32_t log2_max_pcm_coding_block_size_minus3     : 2;
+        uint32_t log2_min_pcm_coding_block_size_minus3     : 2;
+        uint32_t reserved                                  : 10;
+    } bits;
+    uint32_t value;
+} VAConfigAttribValEncHEVCBlockSizes;
+
+_Static_assert(sizeof(VAConfigAttribValEncHEVCBlockSizes) == sizeof(uint32_t),
+               "VAConfigAttribValEncHEVCBlockSizes must be 32 bits");
 
 typedef struct _VAConfigAttrib {
     VAConfigAttribType type;

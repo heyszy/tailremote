@@ -9,8 +9,8 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
-#include <winhttp.h>
 #include <ctime>
+#include "HttpClient.h"
 #include "I18n.h"
 #include "Json.h"
 #include "SettingsStore.h"
@@ -79,49 +79,35 @@ struct WsaGuard {
     ~WsaGuard() { if (active) WSACleanup(); }
 };
 
-struct WinHttpHandle {
-    HINTERNET h = nullptr;
-    ~WinHttpHandle() { if (h) WinHttpCloseHandle(h); }
-    operator HINTERNET() const { return h; }
-};
-
 bool relayWakeHttp(const std::string& dns, std::string_view mac, std::string_view broadcast,
                    std::string& viaOut, std::string& errOut) {
     if (dns.empty() || dns.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != std::string::npos) {
         errOut = "Invalid relay host name.";
         return false;
     }
-    WinHttpHandle session{WinHttpOpen(L"TailRemote", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0)};
-    if (!session) { errOut = "Could not open WinHTTP session."; return false; }
-    WinHttpSetTimeouts(session, 2000, 2000, 3000, 5000);
     std::wstring hostW(dns.begin(), dns.end());
-    WinHttpHandle conn{WinHttpConnect(session, hostW.c_str(), 7443, 0)};
-    WinHttpHandle req{conn ? WinHttpOpenRequest(conn, L"POST", L"/api/wake", nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE) : nullptr};
-    if (!req) { errOut = "Could not connect to relay peer."; return false; }
-    DWORD disable = WINHTTP_DISABLE_REDIRECTS;
-    WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
-
     auto bodyDoc = MutJsonDoc::object();
     bodyDoc.root().set("mac", mac);
     if (!broadcast.empty()) bodyDoc.root().set("broadcast", broadcast);
     std::string body = bodyDoc.dump();
     std::wstring headers = L"Origin: https://" + hostW + L":7443\r\nContent-Type: application/json\r\n";
-    if (!WinHttpSendRequest(req, headers.c_str(), DWORD(-1), body.data(), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) ||
-        !WinHttpReceiveResponse(req, nullptr)) {
+
+    tv::http::RequestOptions opts;
+    opts.method = L"POST";
+    opts.path = L"/api/wake";
+    opts.headers = headers.c_str();
+    opts.body = body;
+    opts.secure = true;
+    opts.maxBytes = 32768;
+    auto resp = tv::http::requestDirect(hostW.c_str(), 7443, opts, 2000, 2000, 3000, 5000);
+    if (!resp.transportOk) {
         errOut = "Relay peer did not respond.";
         return false;
     }
-    DWORD status = 0, len = sizeof(status), got = 0;
-    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &len, nullptr);
-    std::string respBody;
-    char buf[2048];
-    while (WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0 && respBody.size() <= 32768) {
-        respBody.append(buf, got);
-    }
-    auto parsed = JsonDoc::parse(respBody);
-    if (status != 200) {
+    auto parsed = JsonDoc::parse(resp.body);
+    if (resp.status != 200) {
         std::string e = parsed.isObject() ? parsed.root().str("error") : std::string();
-        errOut = !e.empty() ? std::move(e) : ("Relay peer returned HTTP " + std::to_string(status) + ".");
+        errOut = !e.empty() ? std::move(e) : ("Relay peer returned HTTP " + std::to_string(resp.status) + ".");
         return false;
     }
     if (parsed.isObject()) viaOut = parsed.root().str("via");

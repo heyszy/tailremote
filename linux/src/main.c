@@ -4,11 +4,11 @@
 #include "tr_json.h"
 #include "tr_omarchy.h"
 #include "panel/tr_panel.h"
+#include "tr_settings.h"
 #include "tr_tailscale.h"
+#include "util/tr_hypr.h"
 
 #include <arpa/inet.h>
-#include <ctype.h>
-#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -118,11 +118,21 @@ static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
         return NULL;
     }
 
-    char req[128];
-    int rlen = snprintf(req, sizeof(req),
+    char local_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    bool has_key = tr_settings_read_local_key(local_key, sizeof(local_key));
+    char req[256];
+    int rlen = 0;
+    if (has_key) {
+        rlen = snprintf(req, sizeof(req),
+                        "GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:%u\r\n"
+                        "%s: %s\r\nConnection: close\r\n\r\n",
+                        (unsigned)port, TR_LOCAL_KEY_HEADER, local_key);
+    } else {
+        rlen = snprintf(req, sizeof(req),
                         "GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
                         (unsigned)port);
-    if (rlen <= 0 || send(fd, req, (size_t)rlen, 0) != rlen) {
+    }
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req) || send(fd, req, (size_t)rlen, 0) != rlen) {
         int e = errno;
         close(fd);
         if (err_out) {
@@ -290,54 +300,6 @@ static void append_meta(char *buf, size_t cap, size_t *len, const char *part) {
     }
 }
 
-static bool str_contains_ci(const char *hay, const char *needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; ++p) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            ++i;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
-}
-
-static bool detect_hyprland(void) {
-    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    if (sig && sig[0] != '\0') return true;
-
-    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
-    if (desktop && str_contains_ci(desktop, "hyprland")) return true;
-
-    char hypr_dir[PATH_MAX];
-    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
-    int n = (xdg_rt && xdg_rt[0] != '\0')
-                ? snprintf(hypr_dir, sizeof(hypr_dir), "%s/hypr", xdg_rt)
-                : snprintf(hypr_dir, sizeof(hypr_dir), "/run/user/%u/hypr", (unsigned)geteuid());
-    if (n <= 0 || (size_t)n >= sizeof(hypr_dir)) return false;
-
-    DIR *d = opendir(hypr_dir);
-    if (!d) return false;
-    bool found = false;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.' &&
-            (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) {
-            continue;
-        }
-        char sock[PATH_MAX];
-        int sn = snprintf(sock, sizeof(sock), "%s/%s/.socket.sock", hypr_dir, ent->d_name);
-        if (sn > 0 && (size_t)sn < sizeof(sock) && access(sock, F_OK) == 0) {
-            found = true;
-            break;
-        }
-    }
-    closedir(d);
-    return found;
-}
-
 static const char *detect_platform_tag(const tr_jv_t *status_root) {
     if (status_root != NULL) {
         if (tr_jv_is_obj(tr_jv_get(status_root, "omarchy"))) {
@@ -349,7 +311,7 @@ static const char *detect_platform_tag(const tr_jv_t *status_root) {
             return "linux/omarchy";
         }
     }
-    if (detect_hyprland()) {
+    if (tr_hypr_detect()) {
         return "linux/hyprland";
     }
     return "linux/wayland";

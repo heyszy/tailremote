@@ -376,6 +376,15 @@ static void test_cookie_echo_adversarial(void)
     CHECK(tailrtc_sctp_feed_packet(srv.sctp, pkt, plen, t0 + 59999ULL) == 0);
     CHECK(tailrtc_sctp_is_established(srv.sctp) == 1);
 
+    /* 6. After SHUTDOWN -> SCTP_STATE_CLOSED, COOKIE-ECHO MUST be rejected */
+    uint8_t sd_chunk[8] = {7u, 0u, 0u, 8u, 0u, 0u, 0u, 0u};
+    uint8_t sd_pkt[64];
+    size_t sd_len = build_raw_sctp_pkt(sd_pkt, sizeof(sd_pkt), srv_vtag, sd_chunk, sizeof(sd_chunk));
+    CHECK(tailrtc_sctp_feed_packet(srv.sctp, sd_pkt, sd_len, t0 + 59999ULL) == 0);
+    CHECK(tailrtc_sctp_is_established(srv.sctp) == 0);
+    CHECK(tailrtc_sctp_feed_packet(srv.sctp, pkt, plen, t0 + 59999ULL) == -4);
+    CHECK(tailrtc_sctp_is_established(srv.sctp) == 0);
+
     sctp_ep_destroy(&srv);
 }
 

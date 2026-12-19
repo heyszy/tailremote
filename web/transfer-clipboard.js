@@ -1,66 +1,34 @@
 import { api } from './api.js';
-import { localizeError, localizeUnexpectedResponse, t } from './i18n.js';
+import { copyTextViaExecCommand, extractClipboardData, hasHtmlMedia, mimeToExt } from './clipboard-data.js';
+import { t } from './i18n.js';
 import { formatBytes, uploadPastedFiles } from './transfer-queue.js';
 
-const hasHtmlMedia = (html) => /<(?:img|svg|picture|canvas|video|object)\b|data:image\//i.test(html);
+export { extractClipboardData };
 
-function mimeToExt(type) {
-  const sub = String(type || '').toLowerCase().split('/')[1]?.split(';')[0]?.split('+')[0] || '';
-  if (sub === 'jpeg') return 'jpg';
-  if (/^[a-z0-9]+$/.test(sub)) return sub;
-  return 'png';
-}
+const CLIPBOARD_POST_TIMEOUT_MS = 5000;
+const CLIPBOARD_GET_TIMEOUT_MS = 10000;
+const PASTE_UPLOAD_STALL_TIMEOUT_MS = 10000;
 
-export function extractClipboardData(dt) {
-  if (!dt) return { kind: 'empty' };
-  const rawFiles = Array.from(dt.files || []);
-  if (!rawFiles.length && dt.items) {
-    for (const item of dt.items) {
-      if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) rawFiles.push(f);
-      }
-    }
+function linkAbort(parentSignal, timeoutMs = 0) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort(parentSignal.reason);
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
-  if (rawFiles.length) {
-    const ts = Date.now();
-    const files = rawFiles.map((file, i) => {
-      if (file.name && file.name.trim()) return file;
-      const ext = mimeToExt(file.type);
-      const suffix = rawFiles.length > 1 ? `-${i + 1}` : '';
-      return new File([file], `clipboard-${ts}${suffix}.${ext}`, {
-        type: file.type,
-        lastModified: file.lastModified,
-      });
-    });
-    return { kind: 'files', files };
+  if (timeoutMs > 0 && !controller.signal.aborted) {
+    timer = setTimeout(() => { timedOut = true; controller.abort('timeout'); }, timeoutMs);
   }
-  const html = dt.getData('text/html');
-  const text = dt.getData('text/plain');
-  if (html && (hasHtmlMedia(html) || !text)) return { kind: 'html', html, text };
-  if (text) return { kind: 'text', text };
-  return { kind: 'empty' };
-}
-
-function copyTextViaExecCommand(text) {
-  if (typeof document === 'undefined' || typeof document.execCommand !== 'function' || typeof document.createElement !== 'function') {
-    return false;
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.setAttribute?.('readonly', '');
-  ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px';
-  document.body.append(ta);
-  ta.focus?.({ preventScroll: true });
-  ta.select?.();
-  ta.setSelectionRange?.(0, text.length);
-  let ok = false;
-  try {
-    ok = Boolean(document.execCommand('copy'));
-  } catch {}
-  ta.value = '';
-  ta.remove?.();
-  return ok;
+  return {
+    controller,
+    isTimedOut: () => timedOut,
+    cleanup() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
 }
 
 export function installClipboard({
@@ -79,6 +47,7 @@ export function installClipboard({
   let clipboardGetInFlight = null;
   let clipboardGetDirty = false;
   let clipboardGetAbort = null;
+  let clipboardPostAbort = null;
   let clipboardPostChain = Promise.resolve();
   let clipboardPostInFlight = 0;
   let clipboardPostSessionKey = null;
@@ -202,6 +171,7 @@ export function installClipboard({
     pasteHintShown = false;
     clearActiveClipboardToast();
     try { clipboardGetAbort?.abort(); } catch {}
+    try { clipboardPostAbort?.abort(); } catch {}
   }
 
   function activeSessionKey() {
@@ -281,28 +251,32 @@ export function installClipboard({
     }
   }
 
-  async function fetchClipboardJson(method = 'GET', body, signal) {
-    const response = await fetch('/api/clipboard', {
-      method,
-      cache: 'no-store',
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
+  async function fetchClipboardJson(method = 'GET', body, { signal, timeoutMs = 0 } = {}) {
+    const { controller, isTimedOut, cleanup } = linkAbort(signal, timeoutMs);
+    const makeAbortErr = () => (isTimedOut()
+      ? Object.assign(new Error(t('transfer.networkError')), { timedOut: true })
+      : Object.assign(new Error(t('transfer.cancelled')), { name: 'AbortError', aborted: true }));
+    if (controller.signal.aborted) {
+      cleanup();
+      throw makeAbortErr();
+    }
+    let onAbort;
+    const abortPromise = new Promise((_, reject) => {
+      onAbort = () => reject(makeAbortErr());
+      controller.signal.addEventListener('abort', onAbort, { once: true });
     });
-    const text = await response.text();
-    let data;
     try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      throw new Error(localizeUnexpectedResponse(response.status));
+      return await Promise.race([
+        api('/api/clipboard', method, body, { signal: controller.signal }),
+        abortPromise,
+      ]);
+    } catch (err) {
+      if (isTimedOut() && !err?.timedOut) throw makeAbortErr();
+      throw err;
+    } finally {
+      controller.signal.removeEventListener('abort', onAbort);
+      cleanup();
     }
-    if (!response.ok) {
-      const error = new Error(localizeError(data.error, data.code, response.status));
-      error.status = response.status;
-      error.code = data.code;
-      throw error;
-    }
-    return data;
   }
 
   async function commitDroppedFiles(files, autoPaste, stageInteractionSeq) {
@@ -343,19 +317,19 @@ export function installClipboard({
     return Boolean(commitRes?.pasted || commitRes?.dropped || commitRes?.pending);
   }
 
-  async function syncClipboardBeforePaste(pastedPayload, { force = false } = {}) {
+  async function syncClipboardBeforePaste(pastedPayload, { force = false, signal, keepAlive } = {}) {
     const sessKey = activeSessionKey();
-    if (!sessKey) return false;
+    if (!sessKey || signal?.aborted) return false;
     if (typeof pastedPayload?.then === 'function') {
       pastedPayload = await pastedPayload;
-      if (activeSessionKey() !== sessKey) return false;
+      if (signal?.aborted || activeSessionKey() !== sessKey) return false;
       if (pastedPayload?.cancelled) return false;
     }
     await localSnapshot;
-    if (activeSessionKey() !== sessKey) return false;
+    if (signal?.aborted || activeSessionKey() !== sessKey) return false;
     if (!force && remoteOwnsClipboard && !leftSinceRemoteOwnership) {
       await flushPendingClipboardWrite(sessKey);
-      if (activeSessionKey() !== sessKey) return false;
+      if (signal?.aborted || activeSessionKey() !== sessKey) return false;
       return true;
     }
     cancelPendingClipboardWrite();
@@ -379,7 +353,7 @@ export function installClipboard({
     } else {
       local = await readLocalClipboard();
     }
-    if (activeSessionKey() !== sessKey) return false;
+    if (signal?.aborted || activeSessionKey() !== sessKey) return false;
     if (local === null) {
       if (!pasteHintShown && showClipboardSurface) {
         pasteHintShown = true;
@@ -425,12 +399,12 @@ export function installClipboard({
     if (!force && lastLocalSig !== null && local.sig === lastLocalSig) return true;
 
     const runPost = async () => {
-      if (activeSessionKey() !== sessKey) return false;
+      if (signal?.aborted || activeSessionKey() !== sessKey) return false;
       await localSnapshot;
       if (clipboardWriteInFlight) {
         try { await clipboardWriteInFlight; } catch {}
       }
-      if (activeSessionKey() !== sessKey) return false;
+      if (signal?.aborted || activeSessionKey() !== sessKey) return false;
       if (!force && remoteOwnsClipboard && !leftSinceRemoteOwnership) return true;
       if (!force && lastLocalSig !== null && local.sig === lastLocalSig) return true;
 
@@ -440,19 +414,22 @@ export function installClipboard({
       pendingRemoteAfterPostSessionKey = null;
       clipboardGetDirty = false;
       try { clipboardGetAbort?.abort(); } catch {}
+      const postLink = linkAbort(signal);
+      const postCtrl = postLink.controller;
+      clipboardPostAbort = postCtrl;
       inFlightPostSig = local.sig;
       inFlightPostEchoConsumed = false;
       clipboardPostSessionKey = sessKey;
       clipboardPostInFlight++;
       try {
         if (local.kind === 'files') {
-          await uploadPastedFiles(local.files);
+          await uploadPastedFiles(local.files, { signal: postCtrl.signal, timeoutMs: PASTE_UPLOAD_STALL_TIMEOUT_MS, keepAlive });
         } else if (local.kind === 'html') {
-          await fetchClipboardJson('POST', { html: local.html, text: local.text });
+          await fetchClipboardJson('POST', { html: local.html, text: local.text }, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
         } else if (local.kind === 'text') {
-          await fetchClipboardJson('POST', { text: local.text });
+          await fetchClipboardJson('POST', { text: local.text }, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
         }
-        if (activeSessionKey() !== sessKey) return false;
+        if (signal?.aborted || postCtrl.signal.aborted || activeSessionKey() !== sessKey) return false;
         if (postVersion === remoteClipboardVersion) {
           remoteOwnsClipboard = false;
           leftSinceRemoteOwnership = false;
@@ -461,11 +438,14 @@ export function installClipboard({
         }
         return true;
       } catch (err) {
-        if (activeSessionKey() === sessKey) {
+        const silentCancel = !err?.timedOut && (err?.aborted || err?.name === 'AbortError' || signal?.aborted || postCtrl.signal.aborted);
+        if (!silentCancel && activeSessionKey() === sessKey) {
           showTransferToast(err.message, { autoHideMs: 4000 });
         }
         return false;
       } finally {
+        postLink.cleanup();
+        if (clipboardPostAbort === postCtrl) clipboardPostAbort = null;
         if (inFlightPostSig === local.sig) {
           inFlightPostSig = null;
           inFlightPostEchoConsumed = false;
@@ -630,7 +610,7 @@ export function installClipboard({
         clipboardGetAbort = controller;
         let data;
         try {
-          data = await fetchClipboardJson('GET', undefined, controller.signal);
+          data = await fetchClipboardJson('GET', undefined, { signal: controller.signal, timeoutMs: CLIPBOARD_GET_TIMEOUT_MS });
         } catch (err) {
           if (err?.name !== 'AbortError' && activeSessionKey() === cur && version === remoteClipboardVersion) {
             showTransferToast(err.message, { autoHideMs: 4000 });
@@ -705,18 +685,31 @@ export function installClipboard({
       scheduleRemoteClipboardWrite(msg.text, version, sessKey);
       return;
     }
-    if (msg.type === 'clipboard-file' && msg.token && msg.name) {
-      const label = t('transfer.downloadLabel', { name: msg.name, size: formatBytes(msg.size) });
+    if (msg.type === 'clipboard-file') {
+      const rawFiles = Array.isArray(msg.files) && msg.files.length > 0 ? msg.files : [msg];
+      const files = rawFiles
+        .filter((f) => f && typeof f.token === 'string' && f.token && typeof f.name === 'string' && f.name)
+        .slice(0, 32);
+      if (!files.length) return;
+      const totalSize = files.reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+      const label = files.length === 1
+        ? t('transfer.downloadLabel', { name: files[0].name, size: formatBytes(files[0].size) })
+        : `${t('transfer.download')} · ${t('transfer.fileCount', { count: files.length })} (${formatBytes(totalSize)})`;
+      clipboardToastActive = true;
       showTransferToast(label, {
         actionLabel: t('transfer.download'),
         onAction: () => {
-          const link = document.createElement('a');
-          link.href = '/api/files/download?token=' + encodeURIComponent(msg.token);
-          link.download = msg.name;
-          document.body.append(link);
-          link.click();
-          link.remove();
+          clipboardToastActive = false;
           hideTransferToast();
+          if (activeSessionKey() !== sessKey) return;
+          for (const file of files) {
+            const link = document.createElement('a');
+            link.href = '/api/files/download?token=' + encodeURIComponent(file.token);
+            link.download = file.name;
+            document.body.append(link);
+            link.click();
+            link.remove();
+          }
         },
         autoHideMs: 12000,
       });

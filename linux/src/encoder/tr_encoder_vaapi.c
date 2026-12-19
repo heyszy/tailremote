@@ -43,23 +43,32 @@ static uint8_t compute_hevc_level_idc(uint32_t w, uint32_t h, uint32_t fps) {
     return 123; /* Level 4.1 */
 }
 
+static uint32_t vaapi_surface_align(const tr_vaapi_ctx_t *enc) {
+    uint32_t align = 16U;
+    if (enc->codec == TR_CODEC_HEVC && enc->hevc_geom.min_cb_size > align) {
+        align = enc->hevc_geom.min_cb_size;
+    }
+    return align;
+}
+
 static void compute_encode_dims(uint32_t src_w, uint32_t src_h,
                                 uint32_t max_w, uint32_t max_h,
-                                bool is_hevc,
+                                bool is_hevc, uint32_t align,
                                 uint32_t *out_w, uint32_t *out_h) {
     if (is_hevc) {
         if (max_w == 0U || max_w > 3840U) max_w = 3840U;
         if (max_h == 0U || max_h > 2160U) max_h = 2160U;
     }
 
+    uint32_t mask = (align >= 16U ? align : 16U) - 1U;
     uint32_t ew = (src_w > 1U) ? (src_w & ~1U) : 2U;
     uint32_t eh = (src_h > 1U) ? (src_h & ~1U) : 2U;
 
-    uint32_t lim_w = (max_w >= 64U) ? (max_w & ~15U) : 0U;
-    uint32_t lim_h = (max_h >= 64U) ? (max_h & ~15U) : 0U;
+    uint32_t lim_w = (max_w >= 64U) ? (max_w & ~mask) : 0U;
+    uint32_t lim_h = (max_h >= 64U) ? (max_h & ~mask) : 0U;
 
-    uint32_t aw = (ew + 15U) & ~15U;
-    uint32_t ah = (eh + 15U) & ~15U;
+    uint32_t aw = (ew + mask) & ~mask;
+    uint32_t ah = (eh + mask) & ~mask;
 
     if ((lim_w > 0U && aw > lim_w) || (lim_h > 0U && ah > lim_h)) {
         double sx = (lim_w > 0U && aw > lim_w) ? ((double)lim_w / (double)src_w) : 1.0;
@@ -69,8 +78,8 @@ static void compute_encode_dims(uint32_t src_w, uint32_t src_h,
         eh = (uint32_t)((double)src_h * s) & ~1U;
         if (ew < 16U) ew = 16U;
         if (eh < 16U) eh = 16U;
-        if (lim_w > 0U && ((ew + 15U) & ~15U) > lim_w) ew = lim_w;
-        if (lim_h > 0U && ((eh + 15U) & ~15U) > lim_h) eh = lim_h;
+        if (lim_w > 0U && ((ew + mask) & ~mask) > lim_w) ew = lim_w;
+        if (lim_h > 0U && ((eh + mask) & ~mask) > lim_h) eh = lim_h;
     }
 
     *out_w = ew;
@@ -122,8 +131,9 @@ static void vaapi_free_encode_resources(tr_vaapi_ctx_t *enc) {
 }
 
 static bool vaapi_alloc_encode_resources(tr_vaapi_ctx_t *enc) {
-    enc->aligned_w = (enc->enc_w + 15U) & ~15U;
-    enc->aligned_h = (enc->enc_h + 15U) & ~15U;
+    uint32_t mask = vaapi_surface_align(enc) - 1U;
+    enc->aligned_w = (enc->enc_w + mask) & ~mask;
+    enc->aligned_h = (enc->enc_h + mask) & ~mask;
     enc->level_idc = (enc->codec == TR_CODEC_HEVC)
         ? compute_hevc_level_idc(enc->enc_w, enc->enc_h, enc->fps)
         : compute_h264_level_idc(enc->enc_w, enc->enc_h, enc->fps);
@@ -198,7 +208,8 @@ static bool vaapi_try_downscale_locked(tr_vaapi_ctx_t *enc) {
     uint32_t fb_h = (enc->max_pic_h > 0U && enc->max_pic_h < target_h) ? enc->max_pic_h : target_h;
     uint32_t new_w = 0, new_h = 0;
     compute_encode_dims(enc->width, enc->height, fb_w, fb_h,
-                        enc->codec == TR_CODEC_HEVC, &new_w, &new_h);
+                        enc->codec == TR_CODEC_HEVC, vaapi_surface_align(enc),
+                        &new_w, &new_h);
     if (new_w == enc->enc_w && new_h == enc->enc_h) {
         return false;
     }
@@ -316,10 +327,26 @@ void *tr_vaapi_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *us
         }
     }
 
+    if (enc->codec == TR_CODEC_HEVC) {
+        VAConfigAttrib bs_attrib;
+        bs_attrib.type  = VAConfigAttribEncHEVCBlockSizes;
+        bs_attrib.value = VA_ATTRIB_NOT_SUPPORTED;
+        uint32_t bs_val = VA_ATTRIB_NOT_SUPPORTED;
+        if (enc->libs.vaGetConfigAttributes(enc->dpy, enc->va_profile, enc->va_entrypoint,
+                                            &bs_attrib, 1) == VA_STATUS_SUCCESS) {
+            bs_val = bs_attrib.value;
+        }
+        const char *vendor = enc->libs.vaQueryVendorString
+            ? enc->libs.vaQueryVendorString(enc->dpy)
+            : NULL;
+        tr_vaapi_hevc_select_geom(bs_val, enc->va_entrypoint, vendor, &enc->hevc_geom);
+    }
+
     enc->max_pic_w = max_pic_w;
     enc->max_pic_h = max_pic_h;
     compute_encode_dims(cfg->width, cfg->height, max_pic_w, max_pic_h,
-                        enc->codec == TR_CODEC_HEVC, &enc->enc_w, &enc->enc_h);
+                        enc->codec == TR_CODEC_HEVC, vaapi_surface_align(enc),
+                        &enc->enc_w, &enc->enc_h);
 
     /* Create encode VAConfig */
     VAConfigAttrib cfg_attribs[3];

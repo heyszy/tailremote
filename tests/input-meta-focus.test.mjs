@@ -581,3 +581,53 @@ test('ordinary AltRight/AltGr on Windows and HangulMode on non-Windows hosts rem
     { action: 'up', code: 'Lang1', modifiers: 0, repeat: false },
   ]);
 });
+
+test('Alt+Tab and Alt+Shift+Tab forward cleanly and releaseAll clears held keys without duplicate ups', () => {
+  const winNav = { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' };
+  const h = createHarness({
+    nav: winNav,
+    getHost: () => ({ platform: 'windows' }),
+  });
+
+  const altDown = h.dispatchStageKey('keydown', { code: 'AltLeft', key: 'Alt', altKey: true });
+  const tabDown = h.dispatchStageKey('keydown', { code: 'Tab', key: 'Tab', altKey: true });
+  const tabUp = h.dispatchStageKey('keyup', { code: 'Tab', key: 'Tab', altKey: true });
+  const shiftDown = h.dispatchStageKey('keydown', { code: 'ShiftLeft', key: 'Shift', altKey: true, shiftKey: true });
+  const shiftTabDown = h.dispatchStageKey('keydown', { code: 'Tab', key: 'Tab', altKey: true, shiftKey: true });
+  const shiftTabUp = h.dispatchStageKey('keyup', { code: 'Tab', key: 'Tab', altKey: true, shiftKey: true });
+  h.dispatchStageKey('keyup', { code: 'ShiftLeft', key: 'Shift', altKey: true, shiftKey: false });
+  h.dispatchStageKey('keyup', { code: 'AltLeft', key: 'Alt', altKey: false });
+
+  assert.equal(altDown.prevented, true);
+  assert.equal(tabDown.prevented, true);
+  assert.equal(tabUp.prevented, true);
+  assert.equal(shiftDown.prevented, true);
+  assert.equal(shiftTabDown.prevented, true);
+  assert.equal(shiftTabUp.prevented, true);
+
+  assert.deepEqual(keyFrames(h.sent), [
+    { action: 'down', code: 'AltLeft', modifiers: 4, repeat: false },
+    { action: 'down', code: 'Tab', modifiers: 4, repeat: false },
+    { action: 'up', code: 'Tab', modifiers: 4, repeat: false },
+    { action: 'down', code: 'ShiftLeft', modifiers: 5, repeat: false },
+    { action: 'down', code: 'Tab', modifiers: 5, repeat: false },
+    { action: 'up', code: 'Tab', modifiers: 5, repeat: false },
+    { action: 'up', code: 'ShiftLeft', modifiers: 4, repeat: false },
+    { action: 'up', code: 'AltLeft', modifiers: 0, repeat: false },
+  ]);
+
+  h.sent.length = 0;
+  h.dispatchStageKey('keydown', { code: 'AltLeft', key: 'Alt', altKey: true });
+  h.dispatchStageKey('keydown', { code: 'Escape', key: 'Escape', altKey: true });
+  h.input.releaseAll();
+  // Late keyup after fullscreen exit / releaseAll must not emit duplicate up frames.
+  h.dispatchStageKey('keyup', { code: 'Escape', key: 'Escape', altKey: true });
+  h.dispatchStageKey('keyup', { code: 'AltLeft', key: 'Alt', altKey: false });
+
+  assert.deepEqual(keyFrames(h.sent), [
+    { action: 'down', code: 'AltLeft', modifiers: 4, repeat: false },
+    { action: 'down', code: 'Escape', modifiers: 4, repeat: false },
+    { action: 'up', code: 'AltLeft', modifiers: 0, repeat: false },
+    { action: 'up', code: 'Escape', modifiers: 0, repeat: false },
+  ]);
+});

@@ -479,3 +479,213 @@ test('visibilitychange foreground watchdog checks decoded frame progress and rec
     globalThis.BroadcastChannel = prevBroadcastChannel;
   }
 });
+
+test('setTouchCursorShape hides touch cursor on none and restores on default', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const svg = { innerHTML: '' };
+  const touchCursor = {
+    style: {
+      display: '',
+      props: new Map(),
+      setProperty(k, v) { this.props.set(k, v); },
+    },
+    querySelector(sel) { return sel === 'svg' ? svg : null; },
+  };
+  const elements = new Map([
+    ['stage', { style: { cursor: '' }, classList: { remove() {}, add() {}, toggle() {} }, hidden: false }],
+    ['touchCursor', touchCursor],
+    ['authForm', { hidden: true, onsubmit: null }],
+    ['authToken', { value: '', focus() {} }],
+    ['authError', { hidden: true, textContent: '' }],
+    ['authSubmit', { disabled: false }],
+    ['reconnect', { hidden: true }],
+    ['overlay', { hidden: true }],
+    ['overlayTitle', { textContent: '' }],
+    ['overlayMsg', { textContent: '' }],
+    ['overlayDetail', { hidden: true, textContent: '' }],
+    ['overlayActions', { hidden: true, innerHTML: '' }],
+    ['hud', { hidden: true }],
+    ['hudText', { textContent: '' }],
+  ]);
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) || { style: {}, classList: { add() {}, remove() {}, toggle() {} }, hidden: false },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  try {
+    const overlay = await import('../web/overlay.js');
+    overlay.initOverlay({ onAuth: () => {}, onReconnect: () => {} });
+    overlay.setTouchCursorShape('none');
+    assert.equal(touchCursor.style.display, 'none');
+    overlay.setTouchCursorShape('default');
+    assert.equal(touchCursor.style.display, '');
+    assert.notEqual(svg.innerHTML, '');
+    overlay.setTouchCursorShape('none');
+    assert.equal(touchCursor.style.display, 'none');
+    overlay.resetRemoteCursor();
+    assert.equal(touchCursor.style.display, '');
+    assert.equal(elements.get('stage').style.cursor, '');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test('resolveHostCaptureCause maps session-locked and ignores unrelated status', async () => {
+  const { resolveHostCaptureCause } = await import('../web/overlay.js');
+  const cause = resolveHostCaptureCause({
+    lastSessionErrorCode: 'session-locked',
+    lastSessionError: 'BitBlt desktop (HRESULT 0x80070006)',
+  });
+  assert.equal(cause?.code, 'session-locked');
+  assert.match(cause?.message || '', /locked/i);
+  assert.equal(cause?.rawError, 'BitBlt desktop (HRESULT 0x80070006)');
+  assert.equal(resolveHostCaptureCause({ lastSessionError: 'BitBlt desktop (HRESULT 0x80070006)' }), null);
+  assert.equal(resolveHostCaptureCause(null), null);
+});
+
+test('overlay resolves session-locked cause during slow connect and failure, preserving AI raw error', async (t) => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const prevNavigator = globalThis.navigator;
+  const prevLocation = globalThis.location;
+
+  const makeEl = (extra = {}) => ({
+    hidden: false,
+    textContent: '',
+    value: '',
+    disabled: false,
+    dataset: {},
+    style: { setProperty() {} },
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this._set.has(c)) this._set.delete(c);
+          else this._set.add(c);
+        } else if (force) this._set.add(c);
+        else this._set.delete(c);
+      },
+      contains(c) { return this._set.has(c); },
+    },
+    focus() {},
+    ...extra,
+  });
+
+  const elements = new Map([
+    ['connection', makeEl({ hidden: false })],
+    ['connectionTitle', makeEl()],
+    ['connectionSub', makeEl({ hidden: true })],
+    ['authForm', makeEl({ hidden: true, onsubmit: null })],
+    ['authToken', makeEl()],
+    ['authError', makeEl({ hidden: true })],
+    ['authSubmit', makeEl()],
+    ['switchDirection', makeEl({ hidden: true })],
+    ['keepDirection', makeEl({ hidden: true })],
+    ['addVirtualButton', makeEl({ hidden: true })],
+    ['dataSaverButton', makeEl({ hidden: false })],
+    ['fallbackH264Button', makeEl({ hidden: false })],
+    ['reconnect', makeEl({ hidden: true })],
+    ['copyForAI', makeEl({ hidden: true, onclick: null })],
+  ]);
+
+  let copiedText = '';
+  let statusPayload = {
+    lastSessionErrorCode: 'session-locked',
+    lastSessionError: 'BitBlt desktop (HRESULT 0x80070006)',
+  };
+
+  globalThis.document = {
+    visibilityState: 'visible',
+    getElementById: (id) => elements.get(id) || makeEl(),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.sessionStorage = { getItem: () => null, removeItem() {}, setItem() {} };
+  globalThis.location = { href: 'https://host.ts.net/' };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      userAgent: 'TestBrowser/1.0',
+      clipboard: { writeText: async (text) => { copiedText = text; } },
+    },
+  });
+  globalThis.fetch = async (url) => {
+    assert.equal(url, '/api/status');
+    return { ok: true, status: 200, text: async () => JSON.stringify(statusPayload) };
+  };
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+
+  try {
+    const overlay = await import('../web/overlay.js');
+    const curSession = { pc: { iceConnectionState: 'connected', connectionState: 'connecting' } };
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    const ctrl = overlay.initOverlay({
+      getHost: () => ({ platform: 'windows', version: '2.2.0', codecs: ['H264'] }),
+      getPrefs: () => ({ codec: 'auto', fps: 60, dataSaver: false, hud: false }),
+      getPanels: () => ({}),
+      getTransfer: () => ({}),
+      getCurrent: () => curSession,
+      getConnStates: () => ({ ice: 'connected', conn: 'failed' }),
+      getRtcStats: () => null,
+      refreshRtcStats: () => {},
+      readInboundVideoDiag: async () => ({ packetsReceived: 0, framesDecoded: 0, codec: '' }),
+      clearConnectOverlay: () => {},
+      reveal: () => {},
+      load: () => {},
+    });
+
+    ctrl.startSlowConnectDiag(curSession);
+    t.mock.timers.tick(4000);
+    await flush();
+    assert.match(elements.get('connectionSub').textContent, /locked/i);
+    assert.equal(elements.get('connectionSub').hidden, false);
+    assert.equal(elements.get('dataSaverButton').hidden, true);
+    assert.equal(elements.get('fallbackH264Button').hidden, true);
+    ctrl.clearSlowConnect();
+
+    ctrl.showConnection('Connection lost.', true, { context: 'WebRTC session', error: 'Connection failed' });
+    await flush();
+    assert.match(elements.get('connectionTitle').textContent, /locked/i);
+    assert.equal(elements.get('copyForAI').hidden, false);
+    await elements.get('copyForAI').onclick();
+    assert.match(copiedText, /hostCause=session-locked/);
+    assert.match(copiedText, /BitBlt desktop \(HRESULT 0x80070006\)/);
+
+    // Unrelated errors (host update / virtual display) must not be overwritten by session-locked.
+    copiedText = '';
+    ctrl.showConnection('Update failed.', true, { context: 'Host update', error: 'Checksum mismatch' });
+    await flush();
+    assert.equal(elements.get('connectionTitle').textContent, 'Update failed.');
+    await elements.get('copyForAI').onclick();
+    assert.doesNotMatch(copiedText, /hostCause=session-locked/);
+
+    // Stale async response must not overwrite a newer showConnection call.
+    let resolveDelayed;
+    globalThis.fetch = async () => new Promise((resolve) => {
+      resolveDelayed = () => resolve({ ok: true, status: 200, text: async () => JSON.stringify(statusPayload) });
+    });
+    ctrl.showConnection('Connection lost.', true, { context: 'WebRTC session', error: 'Connection failed' });
+    ctrl.showConnection('Connecting to your desktop…', false);
+    resolveDelayed();
+    await flush();
+    assert.equal(elements.get('connectionTitle').textContent, 'Connecting to your desktop…');
+  } finally {
+    t.mock.timers.reset();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+    globalThis.sessionStorage = prevSessionStorage;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+    globalThis.location = prevLocation;
+  }
+});

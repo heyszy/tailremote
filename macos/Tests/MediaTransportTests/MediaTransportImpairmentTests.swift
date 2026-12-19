@@ -272,19 +272,8 @@ extension MediaTransportTests {
     // MARK: - Test 7: Lifecycle, Concurrent Sessions & Clean Teardown + Env Switch
 
     @MainActor
-    func test07_LifecycleSequentialConcurrentAndEnvSwitch() async throws {
-        // Verify runtime env switch hook defaults to tailrtc and recognizes the lite alias.
-        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: [:]), .tailrtc)
-        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "tailrtc"]), .tailrtc)
-        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "lite"]), .tailrtc)
-        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "invalid"]), .tailrtc)
-
-        // Verify requesting an unregistered backend throws rather than silently falling back,
-        // without assuming `.tailrtc` must remain unregistered once M1 registers it.
+    func test07_LifecycleSequentialAndConcurrent() async throws {
         let activeBackend = try XCTUnwrap(Self.backend)
-        if !MediaTransportRegistry.isRegistered(.tailrtc) {
-            XCTAssertThrowsError(try MediaTransportRegistry.makeBackend(kind: .tailrtc, useSystemAudioCapture: false))
-        }
 
         // Verify HTTP 404 parity: unnegotiated session returns false for updateStream and nil for renegotiateAudio.
         let pendingSession = try activeBackend.makeSession()
@@ -475,7 +464,6 @@ extension MediaTransportTests {
 
     @MainActor
     func test09_StatsReportsAvgEncodeMsAndTotalEncodeTime() async throws {
-        try XCTSkipIf(Self.backend?.kind != .tailrtc, "avgEncodeMs is emitted by TailRTCBackend")
         let harness = try await makeConnectedHarness(codec: "H264", fps: 30, maxBitrateMbps: 10)
         let feed = startVideoFeed(session: harness.session, width: 1280, height: 720, fps: 30)
         defer {
@@ -501,7 +489,6 @@ extension MediaTransportTests {
 
     @MainActor
     func test10_AbruptDisconnectTearsDownFastWhileIdleStaticScreenStaysAlive() async throws {
-        try XCTSkipIf(Self.backend?.kind != .tailrtc, "liveness watchdog is TailRTCBackend-specific")
         let harness = try await makeConnectedHarness(codec: "H264", fps: 30, maxBitrateMbps: 10)
         let disconnected = LockedFlag()
         harness.session.onDisconnected = {

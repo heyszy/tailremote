@@ -98,12 +98,82 @@ static void testDriverStatePolicy() {
     CHECK(std::strcmp(cliVddStatusLabel(false, true), "disabled") == 0);
 }
 
+static void testAuthenticodeErrorFormatting() {
+    auto untrusted = formatAuthenticodeFailureError(kCertEUntrustedRoot);
+    CHECK(untrusted.find("0x800B0109") != std::string::npos);
+    CHECK(untrusted.find("root certificates") != std::string::npos);
+
+    auto chaining = formatAuthenticodeFailureError(kCertEChaining);
+    CHECK(chaining.find("0x800B010A") != std::string::npos);
+    CHECK(chaining.find("root certificates") != std::string::npos);
+
+    auto genericSig = formatAuthenticodeFailureError(0x800B0100u);
+    CHECK(genericSig.find("0x800B0100") != std::string::npos);
+    CHECK(genericSig.find("root certificates") == std::string::npos);
+
+    auto dllDetail = formatAuthenticodeFailureDetail("MttVDD.dll", kCertEUntrustedRoot);
+    CHECK(dllDetail.find("MttVDD.dll") != std::string::npos);
+    CHECK(dllDetail.find("0x800B0109") != std::string::npos);
+
+    auto catDetail = formatAuthenticodeFailureDetail("MttVDD.cat", 0xE0000242u);
+    CHECK(catDetail.find("MttVDD.cat") != std::string::npos);
+    CHECK(catDetail.find("0xE0000242") != std::string::npos);
+}
+
+static void testPnputilExitClassification() {
+    CHECK(isBenignPnputilExit(true, 0u));
+    CHECK(isBenignPnputilExit(true, kErrNoMoreItems));
+    CHECK(isBenignPnputilExit(true, kErrRebootRequired));
+    CHECK(!isBenignPnputilExit(false, 0u));
+    CHECK(!isBenignPnputilExit(true, 5u));
+    CHECK(!isBenignPnputilExit(true, 0xE0000242u));
+}
+
+static void testInstallExitEncodingAndFormatting() {
+    CHECK(kSetupApiTrustNotEstablished == 0xE0000242u);
+    CHECK(kSetupApiPublisherNotTrusted == 0xE0000243u);
+    CHECK(encodeVddInstallExit(InstallStage::DeviceBind, 0xE0000242u) == 0xE0000242u);
+    CHECK(encodeVddInstallExit(InstallStage::DeviceBind, 0xE0000243u) == 0xE0000243u);
+    CHECK(encodeVddInstallExit(InstallStage::DeviceBind, kCertEUntrustedRoot) == kCertEUntrustedRoot);
+
+    const uint32_t packed = encodeVddInstallExit(InstallStage::DeviceBind, 5u);
+    CHECK(packed != 5u);
+    CHECK(isPackedVddExit(packed));
+    CHECK(unpackVddExitStage(packed) == InstallStage::DeviceBind);
+    CHECK(unpackVddExitWinErr(packed) == 5u);
+
+    CHECK(encodeVddInstallExit(InstallStage::DeviceNotDetected, 0u) == 5u);
+
+    auto trustErr = formatInstallExitError(0xE0000242u);
+    CHECK(trustErr.find("0xE0000242") != std::string::npos);
+    CHECK(trustErr.find("root certificates") != std::string::npos);
+
+    auto pubErr = formatInstallExitError(0xE0000243u);
+    CHECK(pubErr.find("0xE0000243") != std::string::npos);
+    CHECK(pubErr.find("root certificates") != std::string::npos);
+
+    auto packedErr = formatInstallExitError(packed);
+    CHECK(packedErr.find("device-bind") != std::string::npos);
+    CHECK(packedErr.find("5") != std::string::npos);
+
+    auto modeErr = formatInstallExitError(6u);
+    CHECK(modeErr.find("display mode") != std::string::npos);
+
+    auto detail = formatInstallFailureDetail(InstallStage::DeviceBind, 0xE0000242u, true, kErrNoMoreItems);
+    CHECK(detail.find("device-bind") != std::string::npos);
+    CHECK(detail.find("0xE0000242") != std::string::npos);
+    CHECK(detail.find("0x00000103") != std::string::npos);
+}
+
 int main() {
     testPreferredRefreshRatePreservation();
     testDefaultInitialCreationSelection();
     testCurrentModeSatisfactory();
     testSanitizeXmlRefreshRate();
     testDriverStatePolicy();
+    testAuthenticodeErrorFormatting();
+    testPnputilExitClassification();
+    testInstallExitEncodingAndFormatting();
     std::printf("test_virtual_display_mode: %d checks passed\n", g_checks);
     return 0;
 }

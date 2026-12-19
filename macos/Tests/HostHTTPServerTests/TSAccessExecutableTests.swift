@@ -12,6 +12,7 @@ final class TSAccessExecutableTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        TSAccess.invalidateCachedExecutable()
         if let tempDir {
             try? FileManager.default.removeItem(at: tempDir)
         }
@@ -70,5 +71,87 @@ final class TSAccessExecutableTests: XCTestCase {
         let access = try TSAccess.configure(cli: resolved)
         XCTAssertEqual(access.url.absoluteString, "https://mac.tailnet.ts.net:\(TSAccess.remotePort)")
         XCTAssertEqual(access.addresses, ["100.64.0.1"])
+    }
+
+    func testCachedExecutableReusesResolvedPathAndInvalidatesOnFailure() throws {
+        let probeLog = tempDir.appendingPathComponent("probes.log")
+        let failFlag = tempDir.appendingPathComponent("fail-first")
+        let first = tempDir.appendingPathComponent("tailscale-first")
+        let second = tempDir.appendingPathComponent("tailscale-second")
+
+        let firstScript = """
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then
+            echo "first" >> "\(probeLog.path)"
+            if [ -f "\(failFlag.path)" ]; then
+                exit 1
+            fi
+            echo "1.106.4"
+            exit 0
+        fi
+        if [ -f "\(failFlag.path)" ]; then
+            exit 1
+        fi
+        exit 0
+        """
+        let secondScript = """
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then
+            echo "second" >> "\(probeLog.path)"
+            echo "1.106.4"
+            exit 0
+        fi
+        exit 0
+        """
+        try Data(firstScript.utf8).write(to: first)
+        try Data(secondScript.utf8).write(to: second)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: first.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: second.path)
+
+        let candidates = [first.path, second.path]
+        TSAccess.invalidateCachedExecutable()
+
+        let resolved1 = try TSAccess.cachedExecutable(candidates: candidates)
+        let resolved2 = try TSAccess.cachedExecutable(candidates: candidates)
+        XCTAssertEqual(resolved1, first.path)
+        XCTAssertEqual(resolved2, first.path)
+        let probesBeforeFailure = try String(contentsOf: probeLog, encoding: .utf8)
+            .split(separator: "\n")
+        XCTAssertEqual(probesBeforeFailure.count, 1)
+
+        try Data("1".utf8).write(to: failFlag)
+        XCTAssertThrowsError(try TSAccess.configure(cli: first.path))
+
+        let resolvedAfterFailure = try TSAccess.cachedExecutable(candidates: candidates)
+        XCTAssertEqual(resolvedAfterFailure, second.path)
+    }
+
+    func testResolveExecutableRejectsGroupAndWorldWritableBinariesAndDirs() throws {
+        let script = "#!/bin/sh\necho 1.106.4\n"
+
+        let groupWritable = tempDir.appendingPathComponent("tailscale-gw")
+        try Data(script.utf8).write(to: groupWritable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: groupWritable.path)
+        XCTAssertFalse(TSAccess.isTrustedExecutable(at: groupWritable.path))
+
+        let worldWritable = tempDir.appendingPathComponent("tailscale-ww")
+        try Data(script.utf8).write(to: worldWritable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: worldWritable.path)
+        XCTAssertFalse(TSAccess.isTrustedExecutable(at: worldWritable.path))
+
+        let badDir = tempDir.appendingPathComponent("world-writable-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
+        let inBadDir = badDir.appendingPathComponent("tailscale")
+        try Data(script.utf8).write(to: inBadDir)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: inBadDir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: badDir.path)
+        XCTAssertFalse(TSAccess.isTrustedExecutable(at: inBadDir.path))
+
+        let good = tempDir.appendingPathComponent("tailscale-ok")
+        try Data(script.utf8).write(to: good)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: good.path)
+
+        let resolved = try TSAccess.resolveExecutable(candidates: [groupWritable.path, worldWritable.path, inBadDir.path, good.path])
+        XCTAssertEqual(resolved, good.path)
     }
 }

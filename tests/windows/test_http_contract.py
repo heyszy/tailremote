@@ -82,12 +82,16 @@ class HTTPContract(unittest.TestCase):
         for name in ['app.js', 'style.css', 'image.webp', 'icon.png', 'icon.svg', 'app.webmanifest']:
             (self.web / name).write_bytes(('fixture:' + name).encode())
         self.log = open(self.root / 'host.log', 'w')
-        self.proc = subprocess.Popen([str(EXE), str(self.web), str(self.files)], stdin=subprocess.PIPE,
+        self.key_path = self.root / 'local.key'
+        self.proc = subprocess.Popen([str(EXE), str(self.web), str(self.files), str(self.key_path)],
+                                     stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=self.log, text=True)
         self.addCleanup(self.stop_host)
         ready = queue.Queue()
         threading.Thread(target=lambda: ready.put(self.proc.stdout.readline()), daemon=True).start()
         self.port = int(ready.get(timeout=15).strip())
+        self.local_key = self.key_path.read_text(encoding='utf-8').strip()
+        self.assertEqual(len(self.local_key), 64)
         self.origin = f'http://127.0.0.1:{self.port}'
         self.wait(lambda: self.request()[0] == 200)
     def stop_host(self):
@@ -100,6 +104,7 @@ class HTTPContract(unittest.TestCase):
                 self.proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.proc.kill(); self.proc.wait(); self.fail('isolated fixture did not stop')
+            self.assertFalse(self.key_path.exists())
         finally:
             for h in (self.proc.stdin, self.proc.stdout, self.log):
                 try: h.close()
@@ -112,15 +117,18 @@ class HTTPContract(unittest.TestCase):
             if predicate(): return
             time.sleep(.01)
         self.fail('condition did not become true within 5 seconds')
-    def header(self, path='/', method='GET', headers=None, body=b'', port=None):
+    def header(self, path='/', method='GET', headers=None, body=b'', port=None, include_local_key=True):
         p = port or self.port
-        h = {'Host': f'127.0.0.1:{p}'}; h.update(headers or {})
+        h = {'Host': f'127.0.0.1:{p}'}
+        if include_local_key and p == self.port:
+            h['X-TailRemote-Local'] = self.local_key
+        h.update(headers or {})
         lower = {k.lower() for k in h}
         if 'content-length' not in lower and 'transfer-encoding' not in lower: h['Content-Length'] = str(len(body))
         return (f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in h.items()) + '\r\n').encode()
-    def request(self, path='/', method='GET', headers=None, body=b'', port=None):
+    def request(self, path='/', method='GET', headers=None, body=b'', port=None, include_local_key=True):
         with Wire(port or self.port) as c:
-            c.send(self.header(path, method, headers, body, port)); c.send(body)
+            c.send(self.header(path, method, headers, body, port, include_local_key=include_local_key)); c.send(body)
             return c.response(head=method == 'HEAD')
     def post(self, path, body=b'{}', **kw):
         h = {'Origin': self.origin}; h.update(kw.pop('headers', {}))
@@ -292,6 +300,7 @@ class HTTPContract(unittest.TestCase):
         for i in range(6):
             r=self.post('/api/auth',b'{"token":"wrong"}',headers={'Origin':f'http://127.0.0.1:{p}','X-Forwarded-For':f'203.0.113.{i}'},port=p)
             self.assertEqual(r[0],401 if i<5 else 429); self.assertTrue(json.loads(r[2])['authRequired'])
+        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=p)[0],429)
     def test_direct_hot_swap_rollback_disable(self):
         p,token=self.enable(); q=unused_port(); self.direct(q)
         self.wait(lambda:self.request(port=q)[0]==200)
@@ -408,5 +417,20 @@ class HTTPContract(unittest.TestCase):
             else:
                 b=payload(128*1024+i); self.upload(f'concurrent-{i}.bin',b); self.assertEqual((self.files/f'concurrent-{i}.bin').read_bytes(),b)
         with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool: list(pool.map(run,range(20)))
+    def test_loopback_management_requires_local_key(self):
+        wrong = '0' * 64
+        for path, method, extra in [
+            ('/', 'GET', {}),
+            ('/api/status', 'GET', {}),
+            ('/api/peers', 'GET', {}),
+            ('/api/direct', 'POST', {'Origin': self.origin}),
+            ('/api/settings', 'POST', {'Origin': self.origin}),
+        ]:
+            body = b'{}' if method == 'POST' else b''
+            self.assertEqual(self.request(path, method, extra, body, include_local_key=False)[0], 403)
+            self.assertEqual(self.request(path, method, dict(extra, **{'X-TailRemote-Local': wrong}), body, include_local_key=False)[0], 403)
+        self.assertEqual(self.request('/api/status')[0], 200)
+        self.assertEqual(self.request('/api/direct', 'POST', {}, b'{}')[0], 403)
+        self.assertEqual(self.post('/api/direct', b'{}')[0], 200)
 
 if __name__ == '__main__': unittest.main(verbosity=2)

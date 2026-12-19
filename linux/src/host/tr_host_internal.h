@@ -3,6 +3,7 @@
 #include "tr_host.h"
 #include "tr_capture_fit.h"
 #include "tr_clipboard_watch.h"
+#include "tr_vdisp_state.h"
 #include "tr_update.h"
 #include "tr_audio.h"
 #include "tr_capture.h"
@@ -27,7 +28,9 @@ typedef struct {
     bool active;
     uint64_t id;
     char owner[64];
+    char client_id[65];
     bool invalidated;
+    bool replaced;
 } pending_offer_t;
 
 typedef struct {
@@ -40,6 +43,7 @@ typedef struct tr_session {
     bool in_use;
     char id[40];
     char owner[64];
+    char client_id[65];
     char display_id[64];
     char host_ip[64];
     bool direct;
@@ -92,11 +96,10 @@ struct tr_host {
     char hostname[128];
     const char *device_type;
     char direct_token[65];
+    char local_key[65];
+    bool local_key_written;
     char url[320];
-    char headless_name[64];
-    bool dynamic_headless;
-    uint64_t idle_since_ms;
-    uint64_t vdisp_lease_until_ms;
+    tr_vdisp_state_t vdisp;
     bool serve_started;
     bool serve_owned;
 
@@ -116,6 +119,7 @@ struct tr_host {
     pthread_mutex_t mu;
     pthread_mutex_t direct_ctrl_mu;
     pthread_mutex_t vdisp_mu;
+    pthread_mutex_t sleep_inhibit_mu;
     bool stopping;
     uint64_t direct_auth_gen;
     int pending_offers;
@@ -123,8 +127,6 @@ struct tr_host {
     pending_offer_t pending_offers_list[TR_MAX_SESSIONS];
     tr_session_t *sessions[TR_MAX_SESSIONS];
     auth_fail_entry_t auth_fails[TR_MAX_AUTH_TRACK];
-    uint64_t global_auth_fails[8];
-    int global_auth_fail_count;
     char last_session_error[256];
 
     pthread_t reaper_thread;
@@ -138,13 +140,14 @@ struct tr_host {
 
 /* tr_host.c */
 uint64_t tr_host_now_ms(void);
-void tr_host_generate_random_hex(char *out, size_t nbytes);
+bool tr_host_generate_random_hex(char *out, size_t nbytes);
 int tr_host_generate_direct_token(char *out, size_t cap);
 bool tr_host_is_short_direct_token(const char *token);
 bool tr_host_direct_token_matches(const char *candidate, const char *expected);
 void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
                                      char *out, size_t cap);
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host);
+void tr_host_sync_sleep_inhibit(tr_host_t *host);
 bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
 void tr_host_wake_reaper(tr_host_t *host);
 bool tr_host_update_idle_state_locked(tr_host_t *host);

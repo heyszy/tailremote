@@ -105,39 +105,6 @@ void tr_panel_gfx_unload(tr_gfx_t *g) {
     memset(g, 0, sizeof(*g));
 }
 
-bool tr_panel_curl_load(tr_curl_t *c) {
-    memset(c, 0, sizeof(*c));
-    c->h_curl = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
-    if (!c->h_curl) return false;
-    bool ok = true;
-    ok &= load_sym(c->h_curl, &c->global_init, "curl_global_init");
-    ok &= load_sym(c->h_curl, &c->easy_init, "curl_easy_init");
-    ok &= load_sym(c->h_curl, &c->easy_setopt, "curl_easy_setopt");
-    ok &= load_sym(c->h_curl, &c->easy_getinfo, "curl_easy_getinfo");
-    ok &= load_sym(c->h_curl, &c->easy_cleanup, "curl_easy_cleanup");
-    ok &= load_sym(c->h_curl, &c->multi_init, "curl_multi_init");
-    ok &= load_sym(c->h_curl, &c->multi_add_handle, "curl_multi_add_handle");
-    ok &= load_sym(c->h_curl, &c->multi_remove_handle, "curl_multi_remove_handle");
-    ok &= load_sym(c->h_curl, &c->multi_perform, "curl_multi_perform");
-    ok &= load_sym(c->h_curl, &c->multi_poll, "curl_multi_poll");
-    ok &= load_sym(c->h_curl, &c->multi_info_read, "curl_multi_info_read");
-    ok &= load_sym(c->h_curl, &c->multi_cleanup, "curl_multi_cleanup");
-    ok &= load_sym(c->h_curl, &c->multi_setopt, "curl_multi_setopt");
-    if (!ok) {
-        dlclose(c->h_curl);
-        memset(c, 0, sizeof(*c));
-        return false;
-    }
-    (void)c->global_init(TR_CURL_GLOBAL_DEFAULT);
-    c->loaded = true;
-    return true;
-}
-
-void tr_panel_curl_unload(tr_curl_t *c) {
-    if (c->h_curl) dlclose(c->h_curl);
-    memset(c, 0, sizeof(*c));
-}
-
 int tr_panel_render_preview(const tr_panel_config_t *cfg) {
     if (!cfg || !cfg->render_preview_path || !cfg->render_preview_path[0]) {
         fprintf(stderr, "Missing output path for --render-preview\n");

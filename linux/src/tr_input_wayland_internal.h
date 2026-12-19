@@ -94,6 +94,8 @@ struct tr_input {
     uint32_t active_group;
     bool keymap_dirty;
     bool mods_dirty;
+    bool magnify_active;
+    bool magnify_synth_ctrl;
     tr_xkb_t xkb;
     tr_input_hypr_t hypr;
 };
@@ -108,3 +110,4 @@ void tr_input_ensure_default_keymap(struct tr_input *in);
 int tr_input_upload_xkb_keymap(struct tr_input *in);
 void tr_input_push_modifiers_locked(struct tr_input *in, uint32_t dep, uint32_t lat,
                                     uint32_t lock, uint32_t grp, bool force);
+bool tr_input_set_magnify_ctrl_locked(struct tr_input *in, bool active);

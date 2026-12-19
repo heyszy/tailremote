@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import Security
 import ServiceManagement
+import SystemConfiguration
 
 /// Manages the embedded SMAppService LaunchDaemon used to inject HID events on the macOS Lock Screen.
 @MainActor
@@ -15,16 +16,9 @@ enum PrivilegedDaemonService {
         SMAppService.daemon(plistName: plistName)
     }
 
-    static var isEnabled: Bool {
-        service.status == .enabled
-    }
-
     static func setEnabled(_ enabled: Bool) throws {
         if enabled {
             try service.register()
-            if service.status == .requiresApproval {
-                SMAppService.openSystemSettingsLoginItems()
-            }
         } else {
             try service.unregister()
         }
@@ -60,21 +54,19 @@ final class PrivilegedInputClient: @unchecked Sendable {
         }
     }
 
-    /// Converts binary input frames (0x01-0x06) to legacy JSON payloads with tracked drag, click, and pointer state.
-    static func binaryFrameToLegacyJSON(
+    private static func binaryFrameToLegacyObject(
         _ data: Data,
         state: inout LegacySessionState,
         displayBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080),
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) -> String? {
+    ) -> [String: Any]? {
         guard let frame = BinaryInputFrame.decode(data) else { return nil }
-        let obj: [String: Any]
         switch frame {
         case .mouseMove(let mods, let x, let y, let seq):
             let nx = Double(x) / 65535.0
             let ny = Double(y) / 65535.0
             state.lastPoint = (nx, ny)
-            obj = [
+            return [
                 "type": "pointer",
                 "action": "move",
                 "x": nx,
@@ -104,7 +96,7 @@ final class PrivilegedInputClient: @unchecked Sendable {
             } else {
                 state.buttons &= ~mask
             }
-            obj = [
+            return [
                 "type": "pointer",
                 "action": down ? "down" : "up",
                 "button": Int(button),
@@ -129,7 +121,7 @@ final class PrivilegedInputClient: @unchecked Sendable {
                 point = (0.5, 0.5)
             }
             let scale = isPixel ? 1.0 : 10.0
-            obj = [
+            return [
                 "type": "wheel",
                 "x": point.x,
                 "y": point.y,
@@ -138,7 +130,7 @@ final class PrivilegedInputClient: @unchecked Sendable {
                 "modifiers": Int(mods),
             ]
         case .key(let down, let mods, let isRepeat, let code):
-            obj = [
+            return [
                 "type": "key",
                 "action": down ? "down" : "up",
                 "code": code,
@@ -146,11 +138,33 @@ final class PrivilegedInputClient: @unchecked Sendable {
                 "repeat": isRepeat,
             ]
         }
-        guard let encoded = try? JSONSerialization.data(withJSONObject: obj),
+    }
+
+    /// Converts binary input frames (0x01-0x06) to legacy JSON payloads with tracked drag, click, and pointer state.
+    static func binaryFrameToLegacyJSON(
+        _ data: Data,
+        state: inout LegacySessionState,
+        displayBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080),
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> String? {
+        guard let obj = binaryFrameToLegacyObject(data, state: &state, displayBounds: displayBounds, now: now),
+              JSONSerialization.isValidJSONObject(obj),
+              let encoded = try? JSONSerialization.data(withJSONObject: obj),
               let json = String(data: encoded, encoding: .utf8) else {
             return nil
         }
         return json
+    }
+
+    private static func encodeNDJSONEnvelope(_ envelope: [String: Any]) -> String? {
+        guard JSONSerialization.isValidJSONObject(envelope),
+              let encoded = try? JSONSerialization.data(withJSONObject: envelope, options: []),
+              !encoded.contains(0x0A),
+              !encoded.contains(0x0D),
+              let json = String(data: encoded, encoding: .utf8) else {
+            return nil
+        }
+        return json + "\n"
     }
 
     static func buildForwardLine(
@@ -166,13 +180,24 @@ final class PrivilegedInputClient: @unchecked Sendable {
             let bounds = (rawBounds.width > 0 && rawBounds.height > 0)
                 ? rawBounds
                 : CGRect(x: 0, y: 0, width: 1920, height: 1080)
-            if let legacyJSON = binaryFrameToLegacyJSON(data, state: &state, displayBounds: bounds, now: now) {
-                return "{\"session\":\"\(sessionID)\",\"display\":\(display),\"payloadB64\":\"\(b64)\",\"payload\":\(legacyJSON)}\n"
+            var envelope: [String: Any] = [
+                "session": sessionID,
+                "display": display,
+                "payloadB64": b64,
+            ]
+            if let legacyObj = binaryFrameToLegacyObject(data, state: &state, displayBounds: bounds, now: now) {
+                envelope["payload"] = legacyObj
             }
-            return "{\"session\":\"\(sessionID)\",\"display\":\(display),\"payloadB64\":\"\(b64)\"}\n"
+            return encodeNDJSONEnvelope(envelope)
         }
-        guard let payload = String(data: data, encoding: .utf8) else { return nil }
-        return "{\"session\":\"\(sessionID)\",\"display\":\(display),\"payload\":\(payload)}\n"
+        guard let parsedPayload = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+            return nil
+        }
+        return encodeNDJSONEnvelope([
+            "session": sessionID,
+            "display": display,
+            "payload": parsedPayload,
+        ])
     }
 
     func forward(sessionID: String, display: CGDirectDisplayID, data: Data) -> Bool {
@@ -214,7 +239,7 @@ final class PrivilegedInputClient: @unchecked Sendable {
         _ = lock.withLock {
             sessionStates.removeValue(forKey: sessionID)
         }
-        let line = "{\"session\":\"\(sessionID)\",\"action\":\"release\"}\n"
+        guard let line = Self.encodeNDJSONEnvelope(["session": sessionID, "action": "release"]) else { return }
         _ = sendLine(line, connectIfNeeded: false)
     }
 
@@ -287,6 +312,75 @@ final class PrivilegedInputClient: @unchecked Sendable {
 
 /// Headless root daemon entry point (`TailRemote --daemon`), registered via SMAppService.daemon.
 enum PrivilegedInputDaemon {
+    final class ActiveClientRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var clients: [Int32: uid_t] = [:]
+
+        func register(fd: Int32, peerUID: uid_t) {
+            lock.withLock {
+                clients[fd] = peerUID
+            }
+        }
+
+        func unregister(fd: Int32) {
+            lock.withLock {
+                _ = clients.removeValue(forKey: fd)
+            }
+        }
+
+        @discardableResult
+        func revokeUnauthorized(isAuthorized: (uid_t) -> Bool) -> [Int32] {
+            lock.withLock {
+                var revoked: [Int32] = []
+                for (fd, uid) in clients where !isAuthorized(uid) {
+                    _ = Darwin.shutdown(fd, SHUT_RDWR)
+                    revoked.append(fd)
+                }
+                for fd in revoked {
+                    clients.removeValue(forKey: fd)
+                }
+                return revoked
+            }
+        }
+    }
+
+    private static func startConsoleUserMonitor(
+        registry: ActiveClientRegistry,
+        queue: DispatchQueue
+    ) -> SCDynamicStore? {
+        var context = SCDynamicStoreContext(
+            version: 0,
+            info: Unmanaged.passUnretained(registry).toOpaque(),
+            retain: { ptr in
+                UnsafeRawPointer(Unmanaged<ActiveClientRegistry>.fromOpaque(ptr).retain().toOpaque())
+            },
+            release: { ptr in
+                Unmanaged<ActiveClientRegistry>.fromOpaque(ptr).release()
+            },
+            copyDescription: nil
+        )
+        guard let store = SCDynamicStoreCreate(
+            nil,
+            "com.reddawn.tailremote.daemon.console-monitor" as CFString,
+            { store, _, info in
+                guard let info else { return }
+                let registry = Unmanaged<ActiveClientRegistry>.fromOpaque(info).takeUnretainedValue()
+                registry.revokeUnauthorized { uid in
+                    PrivilegedInputDaemon.isPeerCurrentlyAuthorized(uid, store: store)
+                }
+            },
+            &context
+        ) else {
+            return nil
+        }
+        let keys = ["State:/Users/ConsoleUser" as CFString] as CFArray
+        guard SCDynamicStoreSetNotificationKeys(store, keys, nil),
+              SCDynamicStoreSetDispatchQueue(store, queue) else {
+            return nil
+        }
+        return store
+    }
+
     static func run() -> Never {
         signal(SIGPIPE, SIG_IGN)
         let dir = PrivilegedDaemonService.socketDirectory
@@ -323,21 +417,26 @@ enum PrivilegedInputDaemon {
         NSLog("TailRemote daemon: listening on %@", path)
 
         let acceptQueue = DispatchQueue(label: "com.reddawn.tailremote.daemon.accept", qos: .userInteractive)
+        let monitorQueue = DispatchQueue(label: "com.reddawn.tailremote.daemon.console-monitor", qos: .userInteractive)
         let clientQueue = DispatchQueue(label: "com.reddawn.tailremote.daemon.client", qos: .userInteractive, attributes: .concurrent)
+        let clientRegistry = ActiveClientRegistry()
+        let consoleMonitor = startConsoleUserMonitor(registry: clientRegistry, queue: monitorQueue)
         acceptQueue.async {
             while true {
                 let clientFD = Darwin.accept(serverFD, nil, nil)
                 guard clientFD >= 0 else { continue }
-                guard isTrustedTailRemotePeer(clientFD) else {
+                guard let peerUID = authenticatedTailRemotePeerUID(clientFD) else {
                     Darwin.close(clientFD)
                     continue
                 }
                 clientQueue.async {
-                    handleClient(clientFD)
+                    handleClient(clientFD, peerUID: peerUID, registry: clientRegistry)
                 }
             }
         }
-        RunLoop.main.run()
+        withExtendedLifetime(consoleMonitor) {
+            RunLoop.main.run()
+        }
         exit(0)
     }
 
@@ -351,29 +450,108 @@ enum PrivilegedInputDaemon {
         return requirement
     }()
 
-    /// Ensures only a validly signed TailRemote process matching our designated requirement can submit HID events.
-    private static func isTrustedTailRemotePeer(_ fd: Int32) -> Bool {
-        guard let requirement = trustedPeerRequirement else { return false }
+    static func isAuthorizedPeerUID(_ peerUID: uid_t, consoleUID: uid_t, hasConsoleUser: Bool) -> Bool {
+        if peerUID == 0 {
+            return true
+        }
+        guard hasConsoleUser else {
+            return false
+        }
+        return peerUID == consoleUID
+    }
+
+    private static func isPeerCurrentlyAuthorized(_ peerUID: uid_t, store: SCDynamicStore? = nil) -> Bool {
+        if peerUID == 0 {
+            return true
+        }
+        var consoleUID: uid_t = 0
+        let consoleUser = SCDynamicStoreCopyConsoleUser(store, &consoleUID, nil) as String?
+        let hasConsoleUser = consoleUser.map { !$0.isEmpty && $0 != "loginwindow" } ?? false
+        return isAuthorizedPeerUID(peerUID, consoleUID: consoleUID, hasConsoleUser: hasConsoleUser)
+    }
+
+    /// Ensures only a validly signed TailRemote process for root or the active console user can submit HID events.
+    private static func authenticatedTailRemotePeerUID(_ fd: Int32) -> uid_t? {
+        guard let requirement = trustedPeerRequirement else { return nil }
         var token = audit_token_t()
         var len = socklen_t(MemoryLayout<audit_token_t>.size)
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len) == 0,
-              len == socklen_t(MemoryLayout<audit_token_t>.size) else { return false }
+              len == socklen_t(MemoryLayout<audit_token_t>.size) else { return nil }
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard getpeereid(fd, &peerUID, &peerGID) == 0,
+              peerUID == uid_t(token.val.1) else { return nil }
+        guard isPeerCurrentlyAuthorized(peerUID) else {
+            return nil
+        }
         let tokenData = withUnsafeBytes(of: &token) { Data($0) }
         var peerCode: SecCode?
         let attrs = [kSecGuestAttributeAudit: tokenData] as CFDictionary
         guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &peerCode) == errSecSuccess,
-              let peerCode else { return false }
-        return SecCodeCheckValidity(peerCode, [], requirement) == errSecSuccess
+              let peerCode else { return nil }
+        guard SecCodeCheckValidity(peerCode, [], requirement) == errSecSuccess else { return nil }
+        return peerUID
     }
 
-    private static func handleClient(_ fd: Int32) {
-        defer { Darwin.close(fd) }
+    private static func handleClient(_ fd: Int32, peerUID: uid_t, registry: ActiveClientRegistry) {
+        let store = peerUID == 0
+            ? nil
+            : SCDynamicStoreCreate(nil, "com.reddawn.tailremote.daemon" as CFString, nil, nil)
+        var sessions: [String: PlatformInputSession] = [:]
+        processClientStream(
+            fd: fd,
+            peerUID: peerUID,
+            registry: registry,
+            isAuthorized: { uid in
+                isPeerCurrentlyAuthorized(uid, store: store)
+            },
+            onRelease: { sessionKey in
+                DispatchQueue.main.sync {
+                    if let session = sessions.removeValue(forKey: sessionKey) {
+                        session.releaseHeld()
+                    }
+                }
+            },
+            onDispatch: { sessionKey, displayID, payloadData in
+                DispatchQueue.main.sync {
+                    PlatformPower.wakeDisplay(minInterval: 1.0)
+                    let session = sessions[sessionKey] ?? {
+                        let created = PlatformInputSession(display: displayID)
+                        sessions[sessionKey] = created
+                        return created
+                    }()
+                    session.handleDirect(payloadData)
+                }
+            },
+            onReleaseAll: {
+                DispatchQueue.main.sync {
+                    for session in sessions.values { session.releaseHeld() }
+                    sessions.removeAll()
+                }
+            }
+        )
+    }
+
+    static func processClientStream(
+        fd: Int32,
+        peerUID: uid_t,
+        registry: ActiveClientRegistry? = nil,
+        isAuthorized: (uid_t) -> Bool,
+        onRelease: (String) -> Void,
+        onDispatch: (String, CGDirectDisplayID, Data) -> Void,
+        onReleaseAll: () -> Void
+    ) {
+        registry?.register(fd: fd, peerUID: peerUID)
+        defer {
+            registry?.unregister(fd: fd)
+            Darwin.close(fd)
+        }
         var buffer = Data()
         let maxBufferBytes = 64 * 1024
         var chunk = [UInt8](repeating: 0, count: 4096)
-        var sessions: [String: PlatformInputSession] = [:]
+        var active = isAuthorized(peerUID)
 
-        while true {
+        while active {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n <= 0 { break }
             if buffer.count + n > maxBufferBytes {
@@ -384,17 +562,17 @@ enum PrivilegedInputDaemon {
             while let newline = buffer.firstIndex(of: 0x0A) {
                 let line = buffer.prefix(upTo: newline)
                 buffer.removeSubrange(...newline)
+                guard isAuthorized(peerUID) else {
+                    active = false
+                    break
+                }
                 guard !line.isEmpty,
                       let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
                     continue
                 }
                 if (obj["action"] as? String) == "release",
                    let sessionKey = obj["session"] as? String, !sessionKey.isEmpty {
-                    DispatchQueue.main.sync {
-                        if let session = sessions.removeValue(forKey: sessionKey) {
-                            session.releaseHeld()
-                        }
-                    }
+                    onRelease(sessionKey)
                     continue
                 }
                 guard let rawDisplay = obj["display"] as? NSNumber else {
@@ -411,20 +589,9 @@ enum PrivilegedInputDaemon {
                 }
                 let displayID = CGDirectDisplayID(rawDisplay.uint32Value)
                 let sessionKey = (obj["session"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "display-\(displayID)"
-                DispatchQueue.main.sync {
-                    PlatformPower.wakeDisplay(minInterval: 1.0)
-                    let session = sessions[sessionKey] ?? {
-                        let created = PlatformInputSession(display: displayID)
-                        sessions[sessionKey] = created
-                        return created
-                    }()
-                    session.handleDirect(payloadData)
-                }
+                onDispatch(sessionKey, displayID, payloadData)
             }
         }
-        DispatchQueue.main.sync {
-            for session in sessions.values { session.releaseHeld() }
-            sessions.removeAll()
-        }
+        onReleaseAll()
     }
 }

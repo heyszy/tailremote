@@ -600,6 +600,7 @@ void apply(Snapshot next) {
             next.updateState = model.updateState;
             next.updateProgress = model.updateProgress;
             next.updateAvailable = model.updateAvailable;
+            next.updateNotes = model.updateNotes;
             next.updateCurrent = model.updateCurrent;
         }
         if (!next.updateAvailable.empty()) {
@@ -608,6 +609,7 @@ void apply(Snapshot next) {
     } else if (dialogs.activeUpdateInfo && next.updateState == "idle" && !dialogs.updateApplyBusy) {
         next.updateState = "available";
         next.updateAvailable = dialogs.activeUpdateInfo->version;
+        next.updateNotes = dialogs.activeUpdateInfo->notes;
         next.updateCurrent = dialogs.activeUpdateCurrentVer;
     }
     hasFetched = true;

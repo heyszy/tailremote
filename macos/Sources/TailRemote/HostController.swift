@@ -12,10 +12,14 @@ final class HostController {
         }
         return "desktop"
     }()
-    let displays = PlatformDisplays()
+    let displays: PlatformDisplays
     let transfer = PlatformTransfer()
     let dropProbe = DropTargetProbe()
     var nativeFileDrag = NativeFileDrag()
+
+    init(displays: PlatformDisplays? = nil) {
+        self.displays = displays ?? PlatformDisplays()
+    }
     lazy var pasteAtAction: @MainActor (_ normX: Double, _ normY: Double, _ displayID: CGDirectDisplayID) async -> Bool = { [weak self] normX, normY, displayID in
         guard let self else { return false }
         return await self.dropProbe.pasteAt(normX: normX, normY: normY, displayID: displayID)
@@ -30,13 +34,16 @@ final class HostController {
     var onDirectConfigChanged: ((DirectNetworkConfig, @escaping @MainActor (Error?) -> Void) -> Void)?
     private var directUpdating = false
     private var directWaiters: [@MainActor () -> Void] = []
-    private var restoreWork: DispatchWorkItem?
+    private var restoreTask: Task<Void, Never>?
+    private var restoreTaskID: UInt64 = 0
+    var displayRestoreDelay: Duration = .seconds(3)
     lazy var media: MediaEngine = {
         let engine = MediaEngine()
         engine.onAllSessionsClosed = { [weak self] in
             self?.scheduleDisplayRestore()
         }
         engine.onSessionCountChanged = { [weak self] count in
+            if count > 0 { self?.cancelDisplayRestore() }
             self?.transfer.setWatching(count > 0)
         }
         transfer.onClipboardEvent = { [weak engine] json in
@@ -51,14 +58,32 @@ final class HostController {
         return engine
     }()
 
-    private func scheduleDisplayRestore() {
-        restoreWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.media.sessionCount == 0 else { return }
-            self.displays.restorePhysicalModes()
+    private func cancelDisplayRestore() {
+        restoreTask?.cancel()
+    }
+
+    private func waitForCancelledDisplayRestore() async {
+        while let task = restoreTask {
+            task.cancel()
+            await task.value
         }
-        restoreWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    func scheduleDisplayRestore() {
+        let previous = restoreTask
+        previous?.cancel()
+        restoreTaskID &+= 1
+        let id = restoreTaskID
+        let delay = displayRestoreDelay
+        restoreTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.restoreTaskID == id { self?.restoreTask = nil }
+            }
+            if let previous { await previous.value }
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled, self.restoreTaskID == id, self.media.sessionCount == 0 else { return }
+            await self.displays.restoreMatchedModes()
+        }
     }
 
     @inline(never)
@@ -196,10 +221,34 @@ final class HostController {
 
     func isSameDeviceRequest(_ req: HostRequest) -> Bool {
         if req.local { return true }
-        if req.direct {
-            return DirectNetwork.isLocalPeerIP(req.clientIP)
-        }
+        if req.direct { return false }
         return req.clientIP.map { access?.addresses.contains($0) == true } == true
+    }
+
+    private static func normalizeClientIP(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("["), value.hasSuffix("]") {
+            value = String(value.dropFirst().dropLast())
+        }
+        guard !value.isEmpty else { return nil }
+        let lowered = value.lowercased()
+        if lowered.hasPrefix("::ffff:") {
+            let tail = String(lowered.dropFirst(7))
+            let parts = tail.split(separator: ".")
+            if parts.count == 4, parts.allSatisfy({ Int($0).map({ (0...255).contains($0) }) ?? false }) {
+                return tail
+            }
+        }
+        return lowered
+    }
+
+    private func authorizeSessionAccess(_ req: HostRequest, sessionID: String) throws {
+        if req.local { return }
+        let callerIP = Self.normalizeClientIP(req.clientIP)
+        if media.sessionAccess(sessionID: sessionID, callerIP: callerIP, direct: req.direct) == .forbidden {
+            throw PlatformError("Session access denied.", status: 403)
+        }
     }
 
     @inline(never)
@@ -227,17 +276,12 @@ final class HostController {
             }
             return ["update": AppUpdater.shared.remoteStatusPayload()]
         case ("DELETE", let p) where p.hasPrefix("/api/sessions/"):
-            media.close(sessionID: String(p.dropFirst("/api/sessions/".count)))
+            let sessionID = String(p.dropFirst("/api/sessions/".count))
+            try authorizeSessionAccess(req, sessionID: sessionID)
+            media.close(sessionID: sessionID)
             return [:] as [String: String]
         case ("GET", "/api/clipboard"):
             return ["text": transfer.clipboardText()]
-        case ("DELETE", let p) where p.hasPrefix("/api/displays/"):
-            let id = String(p.dropFirst("/api/displays/".count))
-            guard displays.list().contains(where: { $0["isVirtual"] as? Bool == true && $0["id"] as? String == id }) else {
-                throw PlatformError("Virtual display not found.", status: 404)
-            }
-            try displays.removeVirtual()
-            return [:] as [String: String]
         default:
             return nil
         }
@@ -339,6 +383,7 @@ final class HostController {
         let maxCaptureSize: (width: Int, height: Int)?
         let trace: Bool
         let switchDirection: Bool
+        let clientID: String?
     }
 
     @inline(never)
@@ -373,11 +418,14 @@ final class HostController {
             }
         let trace = try JSONObject.optBool(o, "trace") == true
         let switchDirection = (try JSONObject.optBool(o, "switchDirection") == true) && !req.direct
+        let rawClientID = try JSONObject.optString(o, "clientId")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientID: String? = rawClientID.flatMap { $0.isEmpty ? nil : String($0.prefix(64)) }
         return ParsedOffer(
             sdp: sdp, display: display, fps: fps, audio: audio,
             maxBitrateMbps: maxBitrateMbps, showCursor: showCursor,
             codec: codec, preferredCodec: preferredCodec, hevcLevel: hevcLevel,
-            maxCaptureSize: maxCaptureSize, trace: trace, switchDirection: switchDirection
+            maxCaptureSize: maxCaptureSize, trace: trace, switchDirection: switchDirection,
+            clientID: clientID
         )
     }
 
@@ -419,7 +467,8 @@ final class HostController {
                 codec: parsed.codec, preferredCodec: parsed.preferredCodec, hevcLevel: parsed.hevcLevel,
                 maxCaptureSize: parsed.maxCaptureSize, audio: parsed.audio,
                 hostIPs: hostIPs, viewer: viewer, direct: req.direct,
-                switchDirection: parsed.switchDirection, trace: parsed.trace
+                ownerClientIP: Self.normalizeClientIP(req.clientIP),
+                switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
             )
             return ["sessionID": result.sessionID, "sdp": result.sdp]
         } catch {
@@ -434,6 +483,10 @@ final class HostController {
         guard parts.count == 4 else { throw PlatformError("Unknown endpoint.", status: 404) }
         let sessionID = String(parts[2])
         let action = parts[3]
+        guard action == "audio" || action == "stream" || action == "display" else {
+            throw PlatformError("Unknown endpoint.", status: 404)
+        }
+        try authorizeSessionAccess(req, sessionID: sessionID)
         let body = try JSONObject.decode(req.body)
         if action == "audio" {
             guard let sdp = body["sdp"] as? String else {
@@ -541,6 +594,17 @@ final class HostController {
         return [:] as [String: String]
     }
 
+    private func runDisplayMutation(_ body: () async throws -> Void) async throws {
+        let hadPendingRestore = restoreTask != nil
+        await waitForCancelledDisplayRestore()
+        do {
+            try await body()
+        } catch {
+            if hadPendingRestore && media.sessionCount == 0 && restoreTask == nil { scheduleDisplayRestore() }
+            throw error
+        }
+    }
+
     @inline(never)
     private func handleDisplaysPost(_ req: HostRequest) async throws -> Any {
         let v = try JSONObject.decode(req.body)
@@ -549,12 +613,27 @@ final class HostController {
               let hiDPI = JSONObject.bool(v, "hiDPI") else {
             throw PlatformError("Supply width, height and hiDPI.", status: 400)
         }
-        try await displays.setVirtual(width: width, height: height, hiDPI: hiDPI)
+        _ = try PlatformDisplays.validatedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI)
+        try await runDisplayMutation {
+            try await displays.setVirtual(width: width, height: height, hiDPI: hiDPI)
+        }
         displayError = nil
         guard let id = displays.resolve("virtual"), let row = displays.row(id) else {
             throw PlatformError("The virtual display is unavailable.", status: 500)
         }
         return row
+    }
+
+    @inline(never)
+    private func handleDisplayDelete(_ req: HostRequest) async throws -> Any {
+        let id = String(req.path.dropFirst("/api/displays/".count))
+        guard displays.list().contains(where: { $0["isVirtual"] as? Bool == true && $0["id"] as? String == id }) else {
+            throw PlatformError("Virtual display not found.", status: 404)
+        }
+        try await runDisplayMutation {
+            try displays.removeVirtual()
+        }
+        return [:] as [String: String]
     }
 
     @inline(never)
@@ -564,14 +643,29 @@ final class HostController {
             throw PlatformError("This display is unavailable.", status: 404)
         }
         let mode = try JSONObject.decode(req.body)
-        if try JSONObject.optBool(mode, "restore") == true {
-            try await displays.restoreMode(id)
+        let isRestore = try JSONObject.optBool(mode, "restore") == true
+        let target: (width: Int, height: Int, hiDPI: Bool)?
+        if isRestore {
+            target = nil
         } else if let width = try JSONObject.optInt(mode, "width"),
                   let height = try JSONObject.optInt(mode, "height"),
                   let hiDPI = try JSONObject.optBool(mode, "hiDPI") {
-            try await displays.match(id, width: width, height: height, hiDPI: hiDPI)
+            guard width > 0, height > 0 else {
+                throw PlatformError("The display size must be positive.", status: 400)
+            }
+            if id == displays.resolve("virtual") {
+                _ = try PlatformDisplays.validatedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI)
+            }
+            target = (width, height, hiDPI)
         } else {
             throw PlatformError("Supply width, height and hiDPI, or request restore.", status: 400)
+        }
+        try await runDisplayMutation {
+            if let target {
+                try await displays.match(id, width: target.width, height: target.height, hiDPI: target.hiDPI)
+            } else {
+                try await displays.restoreMode(id)
+            }
         }
         await media.refreshDisplayGeometry(displayID: id)
         guard let row = displays.row(id) else { throw PlatformError("This display is unavailable.", status: 404) }
@@ -610,7 +704,12 @@ final class HostController {
                 response = try await handleSessionPost(req)
             case ("GET", let p) where p.hasPrefix("/api/sessions/") && p.hasSuffix("/stats"):
                 let path = p.split(separator: "/")
-                guard path.count == 4, let stats = await media.stats(sessionID: String(path[2])) else {
+                guard path.count == 4 else {
+                    throw PlatformError("Session closed.", status: 404)
+                }
+                let sessionID = String(path[2])
+                try authorizeSessionAccess(req, sessionID: sessionID)
+                guard let stats = await media.stats(sessionID: sessionID) else {
                     throw PlatformError("Session closed.", status: 404)
                 }
                 response = stats
@@ -620,6 +719,8 @@ final class HostController {
                 response = try await handleClipboardPost(req)
             case ("POST", "/api/displays"):
                 response = try await handleDisplaysPost(req)
+            case ("DELETE", let p) where p.hasPrefix("/api/displays/"):
+                response = try await handleDisplayDelete(req)
             case ("POST", let p) where p.hasPrefix("/api/displays/") && p.hasSuffix("/mode"):
                 response = try await handleDisplayModePost(req)
             default:

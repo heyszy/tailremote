@@ -73,6 +73,58 @@ inline ServeRouteState evaluateServeConfig(
     }
     return ServeRouteState::NeedsConfigure;
 }
+
+inline std::wstring tailscaleCliFromServiceBinaryPath(std::wstring_view binaryPath) {
+    auto isSpace = [](wchar_t c) { return c == L' ' || c == L'\t'; };
+    auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    auto isAsciiAlpha = [](wchar_t c) {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+    };
+    auto eqAsciiNoCase = [](std::wstring_view a, std::wstring_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            wchar_t ca = a[i];
+            wchar_t cb = b[i];
+            if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
+            if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+
+    while (!binaryPath.empty() && isSpace(binaryPath.front())) binaryPath.remove_prefix(1);
+    if (binaryPath.empty()) return {};
+
+    std::wstring_view exePath;
+    if (binaryPath.front() == L'"') {
+        const size_t close = binaryPath.find(L'"', 1);
+        if (close == std::wstring_view::npos) return {};
+        if (close + 1 < binaryPath.size() && !isSpace(binaryPath[close + 1])) return {};
+        exePath = binaryPath.substr(1, close - 1);
+    } else {
+        bool found = false;
+        for (size_t i = 0; i + 4 <= binaryPath.size(); ++i) {
+            if (eqAsciiNoCase(binaryPath.substr(i, 4), L".exe") &&
+                (i + 4 == binaryPath.size() || isSpace(binaryPath[i + 4]))) {
+                exePath = binaryPath.substr(0, i + 4);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return {};
+    }
+
+    if (exePath.size() < 4 || exePath.find(L'"') != std::wstring_view::npos) return {};
+    if (!isAsciiAlpha(exePath[0]) || exePath[1] != L':' || !isSep(exePath[2])) return {};
+
+    const size_t slash = exePath.find_last_of(L"\\/");
+    if (slash == std::wstring_view::npos) return {};
+    if (!eqAsciiNoCase(exePath.substr(slash + 1), L"tailscaled.exe")) return {};
+
+    std::wstring out(exePath.substr(0, slash + 1));
+    out.append(L"tailscale.exe");
+    return out;
+}
 bool tailscale(std::wstring args, std::string& out, std::string& err, TailnetErrKind* kindOut = nullptr);
 struct TailnetPeer {
     std::string id, name, dns, os, curAddr, relay, url, deviceType, lastSeen;
@@ -111,5 +163,38 @@ std::string resolvedLanguage();
 std::string skippedUpdateVersion();
 bool saveSettings(JsonVal, std::string* err = nullptr);
 bool configureServe(const Tailnet&, std::string& err, TailnetErrKind* kindOut = nullptr);
+
+template <class RunTailscale>
+inline bool configureServeWith(const Tailnet& net, std::string& err, TailnetErrKind* kindOut, RunTailscale&& runTailscale) {
+    if (kindOut) *kindOut = TailnetErrKind::None;
+    std::string raw;
+    if (!runTailscale(L"serve status --json", raw, err, kindOut)) return false;
+    auto configDoc = JsonDoc::parse(raw);
+    if (!configDoc.isObject()) {
+        if (kindOut) *kindOut = TailnetErrKind::Transient;
+        err = "Invalid Tailscale Serve status";
+        return false;
+    }
+    auto failFatal = [&](const char* msg) {
+        if (kindOut) *kindOut = TailnetErrKind::Fatal;
+        err = msg;
+        return false;
+    };
+    switch (evaluateServeConfig(configDoc.root(), net.authority)) {
+        case ServeRouteState::AlreadyConfigured:
+            return true;
+        case ServeRouteState::PublicFunnel:
+            return failFatal("Port 7443 has public Funnel access enabled");
+        case ServeRouteState::Conflict:
+            return failFatal("Tailscale port 7443 already serves a different application.");
+        case ServeRouteState::NeedsConfigure:
+            break;
+    }
+    if (net.certDomains.empty())
+        return failFatal("Enable MagicDNS and HTTPS Certificates in your Tailscale Admin Console (https://login.tailscale.com/admin/dns).");
+    std::string ignored;
+    return runTailscale(L"serve --bg --https=7443 http://127.0.0.1:17581", ignored, err, kindOut);
+}
+
 std::wstring executableDirectory();
 } // namespace tv

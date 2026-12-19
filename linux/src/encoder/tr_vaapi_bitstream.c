@@ -162,7 +162,7 @@ size_t tr_vaapi_pack_h264_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
         bs_put_ue(&bs, (enc->aligned_h - enc->enc_h) / 2U);
     }
 
-    /* VUI parameters: BT.709 limited range + low-delay bitstream restriction */
+    /* VUI parameters: sRGB / BT.709 limited range + low-delay bitstream restriction */
     bs_put_bits(&bs, 1, 1); /* vui_parameters_present_flag */
     bs_put_bits(&bs, 0, 1); /* aspect_ratio_info_present_flag */
     bs_put_bits(&bs, 0, 1); /* overscan_info_present_flag */
@@ -171,7 +171,7 @@ size_t tr_vaapi_pack_h264_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_bits(&bs, 0, 1); /* video_full_range_flag = 0 (limited) */
     bs_put_bits(&bs, 1, 1); /* colour_description_present_flag */
     bs_put_bits(&bs, 1, 8); /* colour_primaries = BT.709 */
-    bs_put_bits(&bs, 1, 8); /* transfer_characteristics = BT.709 */
+    bs_put_bits(&bs, 13, 8); /* transfer_characteristics = sRGB */
     bs_put_bits(&bs, 1, 8); /* matrix_coefficients = BT.709 */
     bs_put_bits(&bs, 0, 1); /* chroma_loc_info_present_flag */
     bs_put_bits(&bs, 1, 1); /* timing_info_present_flag */
@@ -335,12 +335,12 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_ue(&bs, 1); /* sps_max_dec_pic_buffering_minus1[0] */
     bs_put_ue(&bs, 0); /* sps_max_num_reorder_pics[0] */
     bs_put_ue(&bs, 0); /* sps_max_latency_increase_plus1[0] */
-    bs_put_ue(&bs, 0); /* log2_min_luma_coding_block_size_minus3 = 8x8 */
-    bs_put_ue(&bs, 3); /* log2_diff_max_min_luma_coding_block_size = 64x64 CTU */
-    bs_put_ue(&bs, 0); /* log2_min_luma_transform_block_size_minus2 = 4x4 */
-    bs_put_ue(&bs, 3); /* log2_diff_max_min_transform_block_size = 32x32 */
-    bs_put_ue(&bs, 2); /* max_transform_hierarchy_depth_inter */
-    bs_put_ue(&bs, 2); /* max_transform_hierarchy_depth_intra */
+    bs_put_ue(&bs, enc->hevc_geom.log2_min_luma_cb_size_minus3);
+    bs_put_ue(&bs, enc->hevc_geom.log2_diff_max_min_luma_cb_size);
+    bs_put_ue(&bs, enc->hevc_geom.log2_min_luma_tb_size_minus2);
+    bs_put_ue(&bs, enc->hevc_geom.log2_diff_max_min_luma_tb_size);
+    bs_put_ue(&bs, enc->hevc_geom.max_transform_hierarchy_depth_inter);
+    bs_put_ue(&bs, enc->hevc_geom.max_transform_hierarchy_depth_intra);
     bs_put_bits(&bs, 0, 1); /* scaling_list_enabled_flag */
     bs_put_bits(&bs, 0, 1); /* amp_enabled_flag */
     bs_put_bits(&bs, 0, 1); /* sample_adaptive_offset_enabled_flag */
@@ -357,7 +357,7 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_bits(&bs, 0, 1); /* sps_temporal_mvp_enabled_flag */
     bs_put_bits(&bs, 0, 1); /* strong_intra_smoothing_enabled_flag */
 
-    /* VUI parameters: BT.709 limited range + timing info */
+    /* VUI parameters: sRGB / BT.709 limited range + timing info */
     bs_put_bits(&bs, 1, 1); /* vui_parameters_present_flag */
     bs_put_bits(&bs, 0, 1); /* aspect_ratio_info_present_flag */
     bs_put_bits(&bs, 0, 1); /* overscan_info_present_flag */
@@ -366,7 +366,7 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_bits(&bs, 0, 1); /* video_full_range_flag = 0 (limited) */
     bs_put_bits(&bs, 1, 1); /* colour_description_present_flag */
     bs_put_bits(&bs, 1, 8); /* colour_primaries = BT.709 */
-    bs_put_bits(&bs, 1, 8); /* transfer_characteristics = BT.709 */
+    bs_put_bits(&bs, 13, 8); /* transfer_characteristics = sRGB */
     bs_put_bits(&bs, 1, 8); /* matrix_coefficients = BT.709 */
     bs_put_bits(&bs, 0, 1); /* chroma_loc_info_present_flag */
     bs_put_bits(&bs, 0, 1); /* neutral_chroma_indication_flag */
@@ -387,7 +387,7 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     return bs_to_annexb(&bs, hdr, 2, out, out_cap);
 }
 
-size_t tr_vaapi_pack_hevc_pps(uint8_t *out, size_t out_cap) {
+size_t tr_vaapi_pack_hevc_pps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t out_cap) {
     tr_bs_t bs;
     bs_init(&bs);
 
@@ -404,7 +404,7 @@ size_t tr_vaapi_pack_hevc_pps(uint8_t *out, size_t out_cap) {
     bs_put_bits(&bs, 0, 1); /* constrained_intra_pred_flag */
     bs_put_bits(&bs, 0, 1); /* transform_skip_enabled_flag */
     bs_put_bits(&bs, 1, 1); /* cu_qp_delta_enabled_flag */
-    bs_put_ue(&bs, 3); /* diff_cu_qp_delta_depth */
+    bs_put_ue(&bs, enc->hevc_geom.diff_cu_qp_delta_depth); /* diff_cu_qp_delta_depth */
     bs_put_se(&bs, 0); /* pps_cb_qp_offset */
     bs_put_se(&bs, 0); /* pps_cr_qp_offset */
     bs_put_bits(&bs, 0, 1); /* pps_slice_chroma_qp_offsets_present_flag */

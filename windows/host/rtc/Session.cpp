@@ -1,15 +1,18 @@
 #include "Session.h"
 #include "Json.h"
+#include "media/TimerResolution.h"
 #include "Service.h"
 #include "TailHTTP.h"
 #include <objbase.h>
-#include <timeapi.h>
 #include <algorithm>
 #include <cctype>
 #include <string_view>
 
 namespace tv {
 namespace {
+constexpr int kMinBitrateBps = 300000;
+constexpr int kDefaultBweStartBps = 4000000;
+
 std::string toUpperAscii(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     return s;
@@ -40,10 +43,12 @@ bool Rtc::ensureHevcSupported() {
     return false;
 }
 
-Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCursor)
-    : rtc_(rtc), display_(std::move(display)), input_(display_.bounds),
-      fps_(fps), maxBitrate_(maxBitrate), maxBitrateAtomic_(maxBitrate),
-      lastTargetBitrate_(std::min(4000000, std::max(300000, maxBitrate))),
+Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCursor,
+                 Input::InputSink inputSink, void* inputSinkCtx)
+    : rtc_(rtc), display_(std::move(display)), input_(display_.bounds, inputSink, inputSinkCtx),
+      fps_(fps), maxBitrate_(maxBitrate),
+      maxBitrateLimit_(std::max(kMinBitrateBps, maxBitrate)),
+      lastTargetBitrate_(std::min(kDefaultBweStartBps, std::max(kMinBitrateBps, maxBitrate))),
       displayId_(display_.id) {
     double width = display_.bounds.right - display_.bounds.left;
     double height = display_.bounds.bottom - display_.bounds.top;
@@ -69,6 +74,7 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
     if (!transport_) {
         return;
     }
+    allowHighTimerResolution();
     if (timeBeginPeriod(1) == TIMERR_NOERROR) {
         timerPeriodActive_ = true;
     }
@@ -76,6 +82,7 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
 }
 
 Session::~Session() {
+    closeSession();
     const bool hadTransport = (transport_ != nullptr);
     if (hadTransport) http::globalTransferPacer().sessionEnded();
     loopback_.stop();
@@ -89,11 +96,16 @@ Session::~Session() {
         tailrtc_destroy(transport_);
         transport_ = nullptr;
     }
-    input_.release();
+    input_.close();
     if (timerPeriodActive_) {
         timeEndPeriod(1);
         timerPeriodActive_ = false;
     }
+}
+
+void Session::closeSession() {
+    closed_.store(true, std::memory_order_release);
+    input_.close();
 }
 
 void Session::onConnectedCb(void* ud) {
@@ -105,7 +117,7 @@ void Session::onConnectedCb(void* ud) {
 
 void Session::onDisconnectedCb(void* ud) {
     auto* self = static_cast<Session*>(ud);
-    self->closed_.store(true, std::memory_order_release);
+    self->closeSession();
 }
 
 void Session::onRequestKeyframeCb(void* ud) {
@@ -115,16 +127,22 @@ void Session::onRequestKeyframeCb(void* ud) {
 
 void Session::onTargetBitrateCb(void* ud, uint32_t bps) {
     auto* self = static_cast<Session*>(ud);
-    const int cap = std::max(300000, self->maxBitrateAtomic_.load(std::memory_order_relaxed));
-    const int clamped = std::clamp(static_cast<int>(bps), 300000, cap);
-    const int prev = self->lastTargetBitrate_.exchange(clamped, std::memory_order_relaxed);
-    const int effectivePrev = std::min(prev, cap);
-    if (tr_pacer_bitrate_dropped(effectivePrev, clamped)) {
-        http::globalTransferPacer().noteCongestion();
+    bool dropped = false;
+    {
+        std::lock_guard lock(self->videoMutex_);
+        const int cap = std::max(kMinBitrateBps, self->maxBitrateLimit_);
+        const int clamped = static_cast<int>(std::clamp<uint32_t>(
+            bps, static_cast<uint32_t>(kMinBitrateBps), static_cast<uint32_t>(cap)));
+        const int effectivePrev = std::min(self->lastTargetBitrate_, cap);
+        self->lastTargetBitrate_ = clamped;
+        self->hasTransportTarget_ = true;
+        dropped = tr_pacer_bitrate_dropped(effectivePrev, clamped);
+        if (self->video_) {
+            self->video_->setTargetBitrate(clamped);
+        }
     }
-    std::lock_guard lock(self->videoMutex_);
-    if (self->video_) {
-        self->video_->setTargetBitrate(clamped);
+    if (dropped) {
+        http::globalTransferPacer().noteCongestion();
     }
 }
 
@@ -136,7 +154,7 @@ void Session::onDataChannelOpenCb(void* ud, const char* label) {
 
 void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) {
     auto* self = static_cast<Session*>(ud);
-    if (!data || len == 0) return;
+    if (!data || len == 0 || self->closed_.load(std::memory_order_acquire)) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
     if (data[0] != '{') {
         if (data[0] >= 0x01 && data[0] <= 0x06) {
@@ -181,12 +199,16 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     self->input_.receive(msg);
 }
 
-void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy) {
+void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy, bool hdr) {
+    int initialRate = 0;
     {
         std::lock_guard lock(videoMutex_);
         if (video_) return;
+        const int cap = std::max(kMinBitrateBps, maxBitrateLimit_);
+        initialRate = hasTransportTarget_
+            ? std::clamp(lastTargetBitrate_, kMinBitrateBps, cap)
+            : std::clamp(startBitrate_, kMinBitrateBps, cap);
     }
-    const int initialRate = std::min(startBitrate_, maxBitrate_);
     auto pipeline = std::make_unique<VideoPipeline>(
         display_, stats, codec, h264Profile, fitPolicy, initialRate,
         [this](const EncodedPacket& p, uint32_t rtpTs90k) {
@@ -201,16 +223,21 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
             tailrtc_send_video_frame_ex(transport_, &vf);
         },
         [this](RECT b) { input_.setBounds(b); },
-        [this] { closed_.store(true, std::memory_order_release); },
+        [this] { closeSession(); },
         [this](bool embedded) {
             sendMessage(embedded ? R"({"type":"cursor-embedded","embedded":true})"
                                  : R"({"type":"cursor-embedded","embedded":false})");
         },
         [this](const char* shape) {
             sendMessage(std::string(R"({"type":"cursor-shape","cursor":")") + shape + R"("})");
-        });
+        },
+        hdr);
     std::lock_guard lock(videoMutex_);
     video_ = std::move(pipeline);
+    if (hasTransportTarget_) {
+        const int cap = std::max(kMinBitrateBps, maxBitrateLimit_);
+        video_->setTargetBitrate(std::clamp(lastTargetBitrate_, kMinBitrateBps, cap));
+    }
 }
 
 void Session::syncAudioLocked(bool wantAudio) {
@@ -229,7 +256,7 @@ void Session::syncAudioLocked(bool wantAudio) {
 bool Session::answer(const std::string& offer, const std::string& ip, bool audio,
                      std::string& sdpOut, std::string& errOut,
                      const std::string& codec, const std::string& preferredCodec, bool direct,
-                     int hevcLevel, int maxWidth, int maxHeight) {
+                     int hevcLevel, int maxWidth, int maxHeight, bool hdr) {
     std::lock_guard lock(negotiation_);
     if (!transport_) {
         errOut = "Session is closed";
@@ -265,9 +292,10 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
         const bool autoSelect = requested.empty() || requested == "AUTO";
         const std::string prefUpper = toUpperAscii(preferredCodec);
         const bool asksH265 = (!autoSelect && (requested == "H265" || requested == "HEVC")) ||
-                              (autoSelect && (prefUpper == "H265" || prefUpper == "HEVC"));
+                              (autoSelect && (prefUpper == "H265" || prefUpper == "HEVC" || (hdr && display_.hdr)));
         const bool hasHevc = asksH265 ? rtc_.ensureHevcSupported() : rtc_.hevcSupported();
         const bool wantH265 = asksH265 && hasHevc;
+        const bool wantMain10 = hdr && display_.hdr && wantH265;
         if (!autoSelect && (requested == "H265" || requested == "HEVC") && !hasHevc) {
             errOut = "Unsupported host codec: " + requested;
             return false;
@@ -278,6 +306,7 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
         }
 
         tailrtc_set_preferred_codec(transport_, wantH265 ? "H265" : "H264");
+        tailrtc_set_prefer_h265_main10(transport_, wantMain10 ? 1 : 0);
         const bool tailscaleOnly = !direct && ip != "127.0.0.1" && ip != "::1";
         tailrtc_set_tailscale_only(transport_, tailscaleOnly ? 1 : 0);
         tailrtc_set_bitrate_limits(transport_, 300000u, static_cast<uint32_t>(std::max(300000, maxBitrate_)));
@@ -307,7 +336,10 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
         const PixelSize fitted = fittedPixelSize(nativeW, nativeH, fps_, fitPolicy_.limits,
                                                  fitPolicy_.maxWidth, fitPolicy_.maxHeight);
         startBitrate_ = std::clamp(int(double(fitted.width) * double(fitted.height) * fps_ * 0.06), 1500000, 16000000);
-        startVideoLocked(encCodec, h264Profile, fitPolicy_);
+        const bool hdrPipeline = wantMain10 &&
+                                 negotiatedCodec_ == TAILRTC_CODEC_H265 &&
+                                 st.negotiated_h265_profile_id == 2;
+        startVideoLocked(encCodec, h264Profile, fitPolicy_, hdrPipeline);
         syncAudioLocked(audio && st.audio_enabled != 0);
     } else {
         const std::string newUfrag = extractSdpAttr(offer, "a=ice-ufrag:");
@@ -336,20 +368,24 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
 void Session::configureStream(int fps, int cap) {
     fps_ = fps;
     maxBitrate_ = cap;
-    maxBitrateAtomic_.store(cap, std::memory_order_relaxed);
-    const int clampedCap = std::max(300000, cap);
-    int prevTarget = lastTargetBitrate_.load(std::memory_order_relaxed);
-    while (prevTarget > clampedCap &&
-           !lastTargetBitrate_.compare_exchange_weak(prevTarget, clampedCap, std::memory_order_relaxed)) {}
+    const int clampedCap = std::max(kMinBitrateBps, cap);
     rateConfigured_ = true;
-    if (transport_) {
-        tailrtc_set_bitrate_limits(transport_, 300000u, static_cast<uint32_t>(clampedCap));
-    }
     {
         std::lock_guard lock(videoMutex_);
-        if (video_) {
-            video_->setTargetBitrate(std::min(startBitrate_, cap));
+        maxBitrateLimit_ = clampedCap;
+        if (lastTargetBitrate_ > clampedCap) {
+            lastTargetBitrate_ = clampedCap;
         }
+        const int target = hasTransportTarget_
+            ? std::clamp(lastTargetBitrate_, kMinBitrateBps, clampedCap)
+            : std::clamp(startBitrate_, kMinBitrateBps, clampedCap);
+        if (video_) {
+            video_->setTargetBitrate(target);
+        }
+    }
+    if (transport_) {
+        tailrtc_set_bitrate_limits(transport_, static_cast<uint32_t>(kMinBitrateBps),
+                                   static_cast<uint32_t>(clampedCap));
     }
     std::lock_guard lock(stats->mutex);
     stats->captureFps.store(fps, std::memory_order_relaxed);
@@ -477,10 +513,12 @@ SessionDiag Session::diagnostics() const {
     d.capture = stats->capture;
     d.colorConvert = stats->colorConvert;
     d.error = stats->error;
+    d.errorCode = stats->errorCode;
     d.width = stats->width;
     d.height = stats->height;
     d.fps = stats->captureFps.load(std::memory_order_relaxed);
     d.framesEncoded = stats->frames;
+    d.hdr = stats->hdr;
     return d;
 }
 

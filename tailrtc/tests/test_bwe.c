@@ -1,6 +1,7 @@
 #include "tailrtc_internal.h"
 #include "test_common.h"
 
+#include <math.h>
 #include <string.h>
 
 static void wr_be16(uint8_t *p, uint16_t v)
@@ -1145,7 +1146,7 @@ static void test_wan_app_limited_burst_and_lan_ramp(void)
     tailrtc_bwe_init(&rtt_bwe, 300000u, 60000000u);
     tailrtc_bwe_on_rtt(&rtt_bwe, 0.0, 1000000LL);
     tailrtc_bwe_on_rtt(&rtt_bwe, -5.0, 1000000LL);
-    tailrtc_bwe_on_rtt(&rtt_bwe, 0.0 / 0.0, 1000000LL);
+    tailrtc_bwe_on_rtt(&rtt_bwe, (double)NAN, 1000000LL);
     CHECK(rtt_bwe.rtt_ms == 0.0 && rtt_bwe.min_rtt_ms == 0.0);
     tailrtc_bwe_on_rtt(&rtt_bwe, 5.0, 1000000LL);
     CHECK(rtt_bwe.rtt_ms == 5.0 && rtt_bwe.min_rtt_ms == 5.0);

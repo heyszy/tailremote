@@ -133,7 +133,7 @@ extension TailRTCSession {
             } else {
                 floorBps = 2_500_000
             }
-            let capBps = bitrateLock.withLock { maxBitrateCapBps }
+            let capBps = stateLock.withLock { $0.maxBitrateCapBps }
             effectiveBps = min(capBps, max(bps, floorBps))
         } else if isSettle {
             effectiveBps = bps
@@ -161,12 +161,12 @@ extension TailRTCSession {
 
     func enqueueTargetBitrate(_ bps: Int) {
         guard bps > 0 else { return }
-        let dropped = bitrateLock.withLock { () -> Bool in
-            guard fixedBenchmarkBitrateBps == nil else { return false }
-            let effectivePrev = min(targetBitrateBps, maxBitrateCapBps)
-            let clamped = min(max(bps, 300_000), maxBitrateCapBps)
-            targetBitrateBps = clamped
-            pendingBitrateBps = clamped
+        let dropped = stateLock.withLock { state -> Bool in
+            guard state.fixedBenchmarkBitrateBps == nil else { return false }
+            let effectivePrev = min(state.targetBitrateBps, state.maxBitrateCapBps)
+            let clamped = min(max(bps, 300_000), state.maxBitrateCapBps)
+            state.targetBitrateBps = clamped
+            state.pendingBitrateBps = clamped
             return tr_pacer_bitrate_dropped(Int64(effectivePrev), Int64(clamped))
         }
         if dropped {
@@ -180,15 +180,17 @@ extension TailRTCSession {
 
     private func ensureEncoderLocked(
         width: Int32,
-        height: Int32
+        height: Int32,
+        wideGamut: Bool
     ) -> (session: VTCompressionSession?, oldEncoder: OwnedVTEncoder?, lowLatency: Bool) {
-        if let vtEncoder, vtWidth == width, vtHeight == height {
+        if let vtEncoder, vtWidth == width, vtHeight == height, vtWideGamut == wideGamut {
             return (vtEncoder.session, nil, vtEncoder.isLowLatencyRateControl)
         }
         let oldEncoder = vtEncoder
         vtEncoder = nil
         vtWidth = 0
         vtHeight = 0
+        vtWideGamut = false
 
         let codecType: CMVideoCodecType = isHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let is4K = Int(width) * Int(height) > 2560 * 1440
@@ -264,12 +266,15 @@ extension TailRTCSession {
         }
 
         let initExpectedFps = max(1, targetFps)
+        let colorPrimaries: CFString = wideGamut
+            ? kCVImageBufferColorPrimaries_P3_D65
+            : kCVImageBufferColorPrimaries_ITU_R_709_2
         let coreProps: [(CFString, CFTypeRef)] = [
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
             (kVTCompressionPropertyKey_ProfileLevel, profileLevel),
-            (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
-            (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
+            (kVTCompressionPropertyKey_ColorPrimaries, colorPrimaries),
+            (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_sRGB),
             (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: initExpectedFps)),
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 7200)),
@@ -278,7 +283,7 @@ extension TailRTCSession {
         for (key, value) in coreProps {
             _ = VTSessionSetProperty(created, key: key, value: value)
         }
-        let (initBps, initFixed) = bitrateLock.withLock { (targetBitrateBps, fixedBenchmarkBitrateBps != nil) }
+        let (initBps, initFixed) = stateLock.withLock { ($0.targetBitrateBps, $0.fixedBenchmarkBitrateBps != nil) }
         applyBitrateProperties(created, bps: initBps, isFixed: initFixed, lowLatency: lowLatencyRateControl)
 
         let maxDelayCount = (isHEVC && is4K) ? 1 : 0
@@ -303,6 +308,7 @@ extension TailRTCSession {
         )
         vtWidth = width
         vtHeight = height
+        vtWideGamut = wideGamut
         lastEncodeTimestampNs = 0
         appliedExpectedFps = initExpectedFps
         appliedSettleActive = false
@@ -319,18 +325,26 @@ extension TailRTCSession {
         }
     }
 
+    private static func isWideGamutPixelBuffer(_ pixelBuffer: CVPixelBuffer) -> Bool {
+        guard let raw = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) else {
+            return false
+        }
+        return CFEqual(raw, kCVImageBufferColorPrimaries_P3_D65)
+    }
+
     func pushVideoFrame(_ pixelBuffer: CVPixelBuffer, timestampNs: Int64, forceKeyFrame: Bool) {
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
         guard width > 0, height > 0 else { return }
+        let frameWideGamut = Self.isWideGamutPixelBuffer(pixelBuffer)
 
         let (session, oldEncoder, lowLatency, shouldForceKF, frameDurationNs, expectedFpsUpdate, settleActive): (VTCompressionSession?, OwnedVTEncoder?, Bool, Bool, Int64, Int?, Bool) = encodeLock.withLock {
             guard !isClosed else { return (nil, nil, false, false, 0, nil, false) }
-            let (enc, old, isLL) = ensureEncoderLocked(width: width, height: height)
-            let (kf, kfDropped): (Bool, Bool) = keyFrameLock.withLock {
-                let result = forceKeyFrame || pendingKeyFrame
-                pendingKeyFrame = false
-                return (result, keyFrameDropCount > 0)
+            let (enc, old, isLL) = ensureEncoderLocked(width: width, height: height, wideGamut: frameWideGamut)
+            let (kf, kfDropped, currentBps): (Bool, Bool, Int) = stateLock.withLock { state in
+                let result = forceKeyFrame || state.pendingKeyFrame
+                state.pendingKeyFrame = false
+                return (result, state.keyFrameDropCount > 0, state.targetBitrateBps)
             }
             guard enc != nil else { return (nil, old, false, kf, 0, nil, false) }
 
@@ -353,16 +367,15 @@ extension TailRTCSession {
             let desiredExpectedFps: Int
             let settleActiveResult: Bool
             if settleMode {
-                let settleFps: Int? = bitrateLock.withLock {
-                    let bps = targetBitrateBps
-                    if is4K {
-                        if bps < 1_500_000 { return 4 }
-                        if bps < 3_000_000 { return 5 }
-                        return bps < 6_000_000 ? 6 : nil
-                    }
-                    if bps < 1_200_000 { return 3 }
-                    if bps < 2_000_000 { return 5 }
-                    return bps < 4_000_000 ? 6 : nil
+                let settleFps: Int?
+                if is4K {
+                    if currentBps < 1_500_000 { settleFps = 4 }
+                    else if currentBps < 3_000_000 { settleFps = 5 }
+                    else { settleFps = currentBps < 6_000_000 ? 6 : nil }
+                } else {
+                    if currentBps < 1_200_000 { settleFps = 3 }
+                    else if currentBps < 2_000_000 { settleFps = 5 }
+                    else { settleFps = currentBps < 4_000_000 ? 6 : nil }
                 }
                 if let settleFps {
                     desiredExpectedFps = min(encFps, settleFps)
@@ -371,7 +384,6 @@ extension TailRTCSession {
                 }
                 settleActiveResult = true
             } else if kf {
-                let currentBps = bitrateLock.withLock { targetBitrateBps }
                 if isPostStopSettle || kfDropped || currentBps < 1_500_000 {
                     desiredExpectedFps = min(encFps, currentBps < 2_000_000 ? 6 : 12)
                     settleActiveResult = true
@@ -392,9 +404,9 @@ extension TailRTCSession {
             }
             if nextExpectedFps != nil || settleActiveResult != appliedSettleActive {
                 appliedSettleActive = settleActiveResult
-                bitrateLock.withLock {
-                    if pendingBitrateBps == nil {
-                        pendingBitrateBps = targetBitrateBps
+                stateLock.withLock { state in
+                    if state.pendingBitrateBps == nil {
+                        state.pendingBitrateBps = state.targetBitrateBps
                     }
                 }
             }
@@ -407,9 +419,9 @@ extension TailRTCSession {
         guard let session else { return }
 
         // Apply pending encoder property updates outside encodeLock.
-        let newBps: Int? = bitrateLock.withLock {
-            let b = pendingBitrateBps
-            pendingBitrateBps = nil
+        let newBps: Int? = stateLock.withLock { state in
+            let b = state.pendingBitrateBps
+            state.pendingBitrateBps = nil
             return b
         }
         let framePixels = Int(width) * Int(height)
@@ -568,9 +580,7 @@ extension TailRTCSession {
                 }
             }
             if sendRc <= 0 {
-                keyFrameLock.withLock {
-                    pendingKeyFrame = true
-                }
+                stateLock.withLock { $0.pendingKeyFrame = true }
                 return false
             }
             return true

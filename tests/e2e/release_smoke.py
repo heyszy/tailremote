@@ -14,7 +14,9 @@ using Headless Chrome over CDP (zero third-party Python dependencies):
                       cleanly without DataChannel error or session drop
   5. CLI 0-JSON     - `tailremote status` exits 0 with human-readable output
                       (local host or `--cli <path>`)
-  6. Clipboard      - Optional (`--clipboard`): `/api/clipboard` text + live
+  6. Virtual /mode  - Phone-aspect virtual display `/mode` request succeeds
+                      without dropping the session (capability-guarded)
+  7. Clipboard      - Optional (`--clipboard`): `/api/clipboard` text + live
                       paste-sync preservation (plus native HTML & PNG on local hosts)
 
 Usage:
@@ -46,11 +48,13 @@ if __package__:
     from .smoke.audio import run_audio_smoke
     from .smoke.cdp import CDPClient
     from .smoke.clipboard import run_clipboard_smoke
+    from .smoke.virtual_display import run_virtual_display_smoke
 else:
     from smoke import CheckResult, is_loopback_url
     from smoke.audio import run_audio_smoke
     from smoke.cdp import CDPClient
     from smoke.clipboard import run_clipboard_smoke
+    from smoke.virtual_display import run_virtual_display_smoke
 
 
 def find_chrome(explicit: str | None = None) -> str:
@@ -93,9 +97,40 @@ def find_chrome(explicit: str | None = None) -> str:
     )
 
 
+def _read_local_key() -> str | None:
+    candidates: list[Path] = []
+    override = os.environ.get("TAILREMOTE_SETTINGS_PATH")
+    if override:
+        candidates.append(Path(override).parent / "local.key")
+    system = platform.system()
+    if system == "Darwin":
+        candidates.append(Path.home() / "Library/Application Support/TailRemote/local.key")
+    elif system == "Windows":
+        prog_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+        candidates.append(Path(prog_data) / "TailRemote" / "local.key")
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg else (Path.home() / ".config")
+        candidates.append(base / "tailremote" / "local.key")
+    for path in candidates:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            key = path.read_text(encoding="utf-8").strip()
+            if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+                return key
+        except OSError:
+            continue
+    return None
+
+
 def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None, origin: str | None = None) -> dict[str, Any]:
     headers = {"Accept": "application/json"}
     data = None
+    if is_loopback_url(url):
+        local_key = _read_local_key()
+        if local_key:
+            headers["X-TailRemote-Local"] = local_key
     if origin:
         headers["Origin"] = origin
     if body is not None:
@@ -484,7 +519,10 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         # ---- Check 5: CLI 0-JSON ----
         results.append(run_cli_smoke(args))
 
-        # ---- Check 6 (optional): Clipboard Roundtrip & Preservation ----
+        # ---- Check 6: Virtual Display /mode ----
+        results.append(run_virtual_display_smoke(cdp, session_id))
+
+        # ---- Check 7 (optional): Clipboard Roundtrip & Preservation ----
         if args.clipboard:
             results.append(run_clipboard_smoke(cdp, session_id, args.url))
 
@@ -585,7 +623,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="TailRemote pre-release E2E smoke gate")
     parser.add_argument("--url", required=True, help="Viewer URL (e.g. http://127.0.0.1:17581 or https://<host>.ts.net:7443)")
     parser.add_argument("--skip-audio-tone", action="store_true", help="Skip playing the 440Hz tone (e.g. remote host without audio playback)")
-    parser.add_argument("--clipboard", action="store_true", help="Run optional Check 6 (/api/clipboard roundtrip and preservation; mutates host clipboard)")
+    parser.add_argument("--clipboard", action="store_true", help="Run optional Check 7 (/api/clipboard roundtrip and preservation; mutates host clipboard)")
     parser.add_argument("--tone-cmd", default=None, help="Custom shell command to play a 440Hz tone on the host (e.g. over SSH)")
     parser.add_argument("--cli", default=None, help="Explicit path to tailremote CLI binary for Check 5")
     parser.add_argument("--chrome", default=None, help="Explicit path to Chrome/Chromium executable")
@@ -601,7 +639,7 @@ def main() -> int:
         return 1
 
     elapsed = time.monotonic() - start
-    expected_checks = 6 if args.clipboard else 5
+    expected_checks = 7 if args.clipboard else 6
     print_summary(args.url, results, elapsed, expected_checks)
     return 0 if (len(results) == expected_checks and all(r.passed for r in results)) else 1
 

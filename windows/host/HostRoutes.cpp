@@ -1,5 +1,6 @@
 #include "HostInternal.h"
 #include "DisplayModes.h"
+#include "media/DesktopSync.h"
 #include "Service.h"
 #include "VirtualDisplay.h"
 #include "WakeOnLAN.h"
@@ -163,16 +164,24 @@ void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s) {
     }
 }
 
-void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
-                          const bool& physicalModes, const std::wstring& web,
-                          const std::function<bool(const Req&)>& local,
-                          const std::function<std::vector<Display>()>& available,
-                          std::mutex& mutex, Tailnet& net, Rtc& rtc, Transfer& transfer,
-                          updater::RemoteManager& updaterMgr,
-                          SessionMap& sessions, DirectConfig& directCfg,
-                          std::string& directError, std::string& lastSessionError,
-                          uint64_t& lastSessionErrorAtMs, bool& restorePending,
-                          std::optional<std::chrono::steady_clock::time_point>& idleSince) {
+void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
+    auto& test = state.test;
+    auto& physicalModes = state.physicalModes;
+    auto& web = state.web;
+    auto& local = state.local;
+    auto& available = state.available;
+    auto& mutex = state.mutex;
+    auto& net = state.net;
+    auto& rtc = state.rtc;
+    auto& transfer = state.transfer;
+    auto& updaterMgr = state.updaterMgr;
+    auto& sessions = state.sessions;
+    auto& directCfg = state.directCfg;
+    auto& directError = state.directError;
+    auto& lastSessionError = state.lastSessionError;
+    auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
+    auto& restorePending = state.restorePending;
+    auto& idleSince = state.idleSince;
     auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
     auto writeLanList = [](MutJsonVal arr, const std::vector<LanInterface>& lans) {
         for (const auto& iface : lans) {
@@ -242,12 +251,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
         auto sessArr = payload.addArr("sessions");
         for (const auto& [sid, active] : sessions) {
             auto d = active.session->diagnostics();
-            if (!d.error.empty()) {
-                lastSessionError = d.error;
-                lastSessionErrorAtMs = GetTickCount64();
-            } else if (d.connectedAtMs > lastSessionErrorAtMs) {
-                lastSessionError.clear();
-            }
+            recordSessionDiagLocked(state, d);
             auto item = sessArr.pushObj();
             item.set("id", sid)
                 .set("direct", active.direct)
@@ -271,8 +275,19 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
                 }
             }
         }
+        if (state.lastSessionErrorCode == "session-locked" && !isCurrentProcessSessionLocked()) {
+            state.lastSessionErrorCode.clear();
+        }
         if (!lastSessionError.empty()) {
             payload.set("lastSessionError", lastSessionError);
+        }
+        if (!state.lastSessionErrorCode.empty()) {
+            payload.set("lastSessionErrorCode", state.lastSessionErrorCode);
+        }
+        if (vddState != vdd::DriverState::NotInstalled) {
+            state.lastVddInstallError.clear();
+        } else if (!state.lastVddInstallError.empty()) {
+            payload.set("lastVddInstallError", state.lastVddInstallError);
         }
         if (serviceInstalled()) {
             auto childExit = lastServiceChildExit();
@@ -501,7 +516,6 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
         const auto reqOwner=ownerOf(r);
         std::vector<std::shared_ptr<Session>> toNotify;
         std::shared_ptr<Session> initiatorToSwitch;
-        std::string initiatorKey;
         std::string expectedDisplayId;
         Display switchedDisplay{};
         auto responseDoc = MutJsonDoc::object();
@@ -509,16 +523,16 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
             d=findDisplay();
             if(d==list.end()) return replyError(res, "Display disconnected", 404);
             for(const auto& [key,active]:sessions) {
-                auto matches=[&](auto& disp){return disp.id==active.displayID;};
+                const auto activeDisplayId = active.session->currentDisplayId();
+                auto matches=[&](auto& disp){return disp.id==activeDisplayId;};
                 auto old=std::find_if(before.begin(),before.end(),matches);
                 if(key==initiator && active.owner==reqOwner &&
-                   (active.displayID==d->id || active.displayID==beforeId)) {
-                    const bool idChanged = active.displayID != d->id;
+                   (activeDisplayId==d->id || activeDisplayId==beforeId)) {
+                    const bool idChanged = activeDisplayId != d->id;
                     if(idChanged || old==before.end() ||
                        !EqualRect(&old->bounds,&d->bounds) || old->refreshRate!=d->refreshRate) {
                         initiatorToSwitch=active.session;
-                        initiatorKey=key;
-                        expectedDisplayId=active.displayID;
+                        expectedDisplayId=activeDisplayId;
                         switchedDisplay=*d;
                     }
                     continue;
@@ -530,17 +544,10 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
             modes::writeRow(responseDoc.root(), *d);
         }
         lock.unlock();
-        if (initiatorToSwitch) {
-            if (!initiatorToSwitch->switchDisplay(switchedDisplay, std::nullopt, std::nullopt,
-                                                  std::nullopt, expectedDisplayId)) {
-                responseDoc.root().set("reconnectRequired", true);
-            } else {
-                std::lock_guard relock(mutex);
-                if (auto i = sessions.find(initiatorKey);
-                    i != sessions.end() && i->second.session == initiatorToSwitch) {
-                    i->second.displayID = initiatorToSwitch->currentDisplayId();
-                }
-            }
+        if (initiatorToSwitch &&
+            !initiatorToSwitch->switchDisplay(switchedDisplay, std::nullopt, std::nullopt,
+                                              std::nullopt, expectedDisplayId)) {
+            responseDoc.root().set("reconnectRequired", true);
         }
         for (const auto& s : toNotify) s->displayChanged();
         reply(res, responseDoc);
@@ -568,7 +575,15 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
                 int pxH = std::clamp(reqH * (hiDPI ? 2 : 1), 480, 2880) & ~1;
                 auto inst = vdd::downloadAndInstallDriverSilent(pxW, pxH, true);
                 if (!inst.ok) {
+                    {
+                        std::lock_guard lock(mutex);
+                        state.lastVddInstallError = inst.detail.empty() ? inst.error : inst.detail;
+                    }
                     return replyError(res, inst.error.empty() ? "Could not install Virtual Display Driver." : inst.error, 500);
+                }
+                {
+                    std::lock_guard lock(mutex);
+                    state.lastVddInstallError.clear();
                 }
                 auto list = available();
                 auto d = std::find_if(list.begin(), list.end(), [](const auto& item){ return vdd::isVirtualOutput(item.name); });
@@ -627,8 +642,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
     });
     srv.Get("/api/displays/{id}/modes",displayModeRoute);
     srv.Post("/api/displays/{id}/mode",displayModeRoute);
-    registerSessionRoutes(srv, isDirect, test, local, available, mutex, net, rtc, transfer,
-                          sessions, directCfg, lastSessionError, lastSessionErrorAtMs, idleSince);
+    registerSessionRoutes(srv, isDirect, state);
     srv.Get("/icon-180.png", [web](const Req&, Res& res){
         if (res.file(fs::join(web, L"icon-180.png"), "image/png")) return;
         auto png = cachedAppleTouchIconPng();

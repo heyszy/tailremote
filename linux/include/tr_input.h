@@ -42,17 +42,26 @@ tr_input_t *tr_input_create_for_display(const char *display_id);
 void tr_input_set_output(tr_input_t *in, const char *display_id);
 void tr_input_destroy(tr_input_t *in);
 
+typedef enum {
+    TR_MAGNIFY_BEGIN  = 0,
+    TR_MAGNIFY_CHANGE = 1,
+    TR_MAGNIFY_END    = 2,
+} tr_magnify_phase_t;
+
 /* Mouse & keyboard injection over Wayland virtual pointer/keyboard protocols (zero-root). */
 void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y);
 void tr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down);
 void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy);
+void tr_input_magnify(tr_input_t *in, tr_magnify_phase_t phase,
+                      bool has_pos, double norm_x, double norm_y, double amount);
 void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods);
 void tr_input_release_all(tr_input_t *in);
 
 /* Keep Hyprland / hypridle awake while a viewer session is active. */
 void tr_input_set_idle_inhibit(tr_input_t *in, bool active);
 
-/* Rich clipboard via ext-data-control-v1 / zwlr-data-control-v1. Caller frees *data_out. */
+/* Rich clipboard via ext-data-control-v1 / zwlr-data-control-v1.
+ * On success, *data_out is heap-allocated and NUL-terminated at (*data_out)[*len_out]; caller frees *data_out. */
 int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out);
 int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len);
 /* CLOCK_MONOTONIC ms when tr_clipboard_write() last started or succeeded, or 0. */
